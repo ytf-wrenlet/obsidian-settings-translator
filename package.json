@@ -1,0 +1,35 @@
+{
+	"name": "obsidian-settings-page-translator",
+	"version": "2.14.7",
+	"description": "Translate third-party plugin settings and dialogs into your preferred language, with an inline translation editor and local cache.",
+	"main": "main.js",
+	"scripts": {
+		"dev": "node esbuild.config.mjs",
+		"build": "tsc -noEmit -skipLibCheck && node esbuild.config.mjs production",
+		"test": "vitest run",
+		"version:patch": "node scripts/bump-version.mjs patch",
+		"version:minor": "node scripts/bump-version.mjs minor",
+		"version:major": "node scripts/bump-version.mjs major",
+		"package": "node scripts/package.mjs",
+		"release": "npm run build && npm run package"
+	},
+	"keywords": [
+		"obsidian",
+		"plugin",
+		"translation",
+		"localization"
+	],
+	"license": "MIT",
+	"author": "鹪灵",
+	"devDependencies": {
+		"@types/jsdom": "^30.0.0",
+		"@types/node": "^20.11.0",
+		"builtin-modules": "^3.3.0",
+		"esbuild": "^0.20.2",
+		"jsdom": "^29.1.1",
+		"obsidian": "latest",
+		"tslib": "^2.6.2",
+		"typescript": "^5.4.5",
+		"vitest": "^3.2.7"
+	}
+}
