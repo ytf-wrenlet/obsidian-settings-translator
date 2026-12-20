@@ -1774,6 +1774,19 @@ export default class SettingsPageTranslator extends Plugin {
 			}
 			// 整块合并：用 {Bn} 占位符保留分段，译后按段回填到各节点。
 			const request = buildSegmentRequest(slots.map((slot) => slot.original));
+			// 选译按单节点保存译文，自动模式则按整块保存。整块缓存不存在、但任一分段
+			// 已在选译中翻译时，改回逐节点查询，避免重新打开页面后整段仍是原文。
+			const hasMergedTranslation = !!this.cache.get(request, lang, pluginId);
+			const hasSeparateTranslation = slots.some(
+				(slot) => !!this.cache.get(slot.original, lang, pluginId)
+			);
+			if (!hasMergedTranslation && hasSeparateTranslation) {
+				for (const slot of slots) {
+					if (!this.isTranslatable(slot.original, lang, slot.node.parentElement, pluginId)) continue;
+					this.addTextGroup(textJobs, slot.original, [slot]);
+				}
+				continue;
+			}
 			this.addTextGroup(textJobs, request, slots);
 		}
 

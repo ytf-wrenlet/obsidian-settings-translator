@@ -1,7 +1,7 @@
 {
 	"id": "settings-page-translator",
 	"name": "插件界面翻译",
-	"version": "2.14.7",
+	"version": "2.14.8",
 	"minAppVersion": "1.4.0",
 	"description": "Translate third-party plugin settings and dialogs into your preferred language, with an inline translation editor and local cache.",
 	"author": "鹪灵",

@@ -66,6 +66,24 @@ describe("设置页 DOM 采集与回填", () => {
 		expect(root.textContent).toBe("Enable sync");
 	});
 
+	it("自动回填复用选译按节点保存的行内分段译文", () => {
+		const description = "A choice is an action QuickAdd can run: create a note, capture text, or run a macro. Group them with folders.";
+		root.innerHTML = `<div class="setting-item-description">${description}<a>Learn more</a></div>`;
+		const translations = new Map([
+			[description, "选项是 QuickAdd 可以运行的操作。"],
+			["Learn more", "了解更多"],
+		]);
+		const plugin = createPlugin(root);
+		plugin.cache.get = (text: string) => translations.get(text);
+
+		const jobs = plugin.collectTextJobs(root, "简体中文", "auto");
+		expect(Array.from(jobs.textJobs.keys())).toEqual([description, "Learn more"]);
+		for (const [original, groups] of jobs.textJobs) {
+			plugin.applyTextJobs(groups, translations.get(original));
+		}
+		expect(root.textContent).toBe("选项是 QuickAdd 可以运行的操作。了解更多");
+	});
+
 	it("跳过用户内容、插件自身区域和已经是中文的内容", () => {
 		root.innerHTML = `
 			<div class="setting-item-name">Enable sync</div>
