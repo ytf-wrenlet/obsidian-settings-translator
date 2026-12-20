@@ -6,10 +6,6 @@ export interface ApiConfig {
 	apiKey: string;
 	model: string;
 	extraPrompt: string;
-	/** 术语表：每行「原文=译文」。 */
-	glossary?: string;
-	/** 未填 API Key 时也尝试调用自定义接口。 */
-	allowKeyless?: boolean;
 	/** LibreTranslate 服务器地址与可选 API Key。 */
 	libreEndpoint?: string;
 	libreApiKey?: string;
@@ -95,6 +91,43 @@ const SPANISH_MARKERS = /[ñ¿¡]/i;
 const FRENCH_STOPWORDS = /\b(?:le|la|les|un|une|des|du|et|est|pour|avec|dans|sur|que|qui|aux|ce|cette|ces|pas)\b/gi;
 const GERMAN_STOPWORDS = /\b(?:der|die|das|und|mit|für|von|ein|eine|ist|den|dem|des|nicht|auf|werden|wird)\b/gi;
 const SPANISH_STOPWORDS = /\b(?:el|la|los|las|un|una|de|del|que|y|en|para|con|por|se|al|es|son)\b/gi;
+/** 中文时段词：Luxon 等日期时间会只把时段本地化，不能因此把整句英文判为中文。 */
+const CHINESE_TIME_MARKERS = /(?:上午|下午|凌晨|早上|清晨|中午|傍晚|晚上|午夜)/g;
+
+const HOTKEY_MODIFIER_RE =
+	/^(?:Ctrl|Control|Strg|Alt|Option|Opt|Shift|Umschalt|Cmd|Command|Meta|Super|Win|Mod|[⌘⌥⌃⇧⊞⎈])$/i;
+const HOTKEY_NAMED_KEY_RE =
+	/^(?:Enter|Return|Esc|Escape|Tab|Space(?:bar)?|Backspace|Delete|Del|Insert|Ins|Home|End|Page\s*Up|Page\s*Down|PgUp|PgDn|Up|Down|Left|Right|Arrow\s*(?:Up|Down|Left|Right)|Print\s*Screen|PrtSc|Pause|Caps\s*Lock|Num\s*Lock|Scroll\s*Lock|F(?:[1-9]|1\d|2[0-4])|[↑↓←→])$/i;
+const HOTKEY_SINGLE_KEY_RE =
+	/^(?:[A-Za-z0-9]|[`~!@#$%^&*()_\-=\[\]\\|;:'",.<>/?{}])$/;
+
+/**
+ * 是否为纯快捷键文本（如 Alt + Enter、Ctrl + ,、Ctrl + Shift + K、⌘K、F2）。
+ * 快捷键是键位名称而非界面文案，翻译或列入选译都没有意义。
+ */
+export function isHotkeyText(text: string): boolean {
+	const value = text.trim();
+	if (!value) return false;
+	// 仅由修饰键符号与一个按键组成（如 ⌘K、⌥⇧P）。
+	if (/^[⌘⌥⌃⇧⊞⎈]+[A-Za-z0-9]$/u.test(value)) return true;
+	// 单独的功能键（F1–F24）。
+	if (/^F(?:[1-9]|1\d|2[0-4])$/i.test(value)) return true;
+	if (!value.includes("+")) return false;
+	const parts = value.split(/\s*\+\s*/).map((part) => part.trim());
+	if (parts.length < 2 || parts.length > 5) return false;
+	let hasModifier = false;
+	for (const part of parts) {
+		if (!part) return false;
+		if (HOTKEY_MODIFIER_RE.test(part)) {
+			hasModifier = true;
+			continue;
+		}
+		if (HOTKEY_NAMED_KEY_RE.test(part) || HOTKEY_SINGLE_KEY_RE.test(part)) continue;
+		return false;
+	}
+	// 至少包含一个修饰键，避免把 “A + B” 这类普通文本误判为快捷键。
+	return hasModifier;
+}
 
 function countMatches(text: string, pattern: RegExp): number {
 	return text.match(pattern)?.length ?? 0;
@@ -136,11 +169,14 @@ export function looksTranslated(text: string, lang: string): boolean {
 	if (chinese) {
 		if (kana > 0 || hangul > 0) return false;
 		// 出现两个以上汉字时，还要排除「英文句子夹带中文时间标记」的情况，
-		// 例如 “Currently: 5:34 下午”。英文单词很少（多为产品名）时才直接视为中文。
+		// 例如 “Currently: 5:34 下午”：时段词不计入汉字占比。
 		if (han >= 2) {
+			const timeMarkers = text.match(CHINESE_TIME_MARKERS)?.length ?? 0;
+			const coreHan = Math.max(0, han - timeMarkers * 2);
+			if (coreHan === 0) return false;
 			const latinWords = text.match(/[A-Za-z]+/g)?.length ?? 0;
 			if (latinWords <= 3) return true;
-			return han / letters.length >= 0.3;
+			return coreHan / letters.length >= 0.3;
 		}
 		return han / letters.length >= 0.4;
 	}
@@ -183,10 +219,11 @@ export type TranslationContext = "settings" | "descriptions";
  * 发送前替换为 {Tn} 占位符，收到译文后再还原，避免模型擅自翻译或改写。
  */
 const PROTECTED_TERMS: RegExp[] = [
-	/\b(?:GPT(?:-\d[\w.]*)?|ChatGPT|Claude(?:\s+\d[\w.]*)?|Gemini(?:\s+\d[\w.]*)?|Llama(?:\s*\d[\w.]*)?|DeepSeek[\w.-]*|Qwen[\w.-]*|Mistral[\w.-]*|Grok[\w.-]*|Ollama|OpenAI|Anthropic|Hugging\s?Face|Whisper|Midjourney|Stable\s+Diffusion|DALL[·-]?E)\b/gi,
-	/\b[\w-]+\.(?:md|markdown|canvas|json|jsonl|yaml|yml|toml|txt|csv|tsv|pdf|png|jpe?g|gif|svg|webp|avif|mp3|mp4|mov|wav|zip|7z|tar|gz|js|mjs|cjs|ts|tsx|jsx|css|scss|html|xml|base|excalidraw)\b/gi,
+	/\{[Vv]\d+\}/g,
+	/\b(?:GPT(?:-\d[\w.]*)?|ChatGPT|Claude(?:\s+\d[\w.]*)?|Gemini(?:\s+\d[\w.]*)?|Llama(?:\s*\d[\w.]*)?|DeepSeek[\w.-]*|Qwen[\w.-]*|Mistral[\w.-]*|Grok[\w.-]*|Ollama|OpenAI|Anthropic|Hugging\s?Face|Whisper|Midjourney|Stable\s+Diffusion|DALL[·-]?E|Perplexity|Copilot|Sora)\b/gi,
+	/\b[\w-]+\.(?:md|markdown|canvas|json|jsonl|yaml|yml|toml|txt|csv|tsv|pdf|png|jpe?g|gif|svg|webp|avif|mp3|mp4|mov|wav|zip|7z|tar|gz|js|mjs|cjs|ts|tsx|jsx|css|scss|html?|xml|base|excalidraw)\b/gi,
 	/(?<![\w-])\.[a-z][a-z0-9]{0,9}\b/gi,
-	/\b(?:API|SDK|URL|URI|HTTP|HTTPS|JSON|YAML|CSS|HTML|SVG|PDF|CSV|PNG|JPG|CLI|UI|UX|AI)\b/g,
+	/\b(?:API|SDK|URL|URI|HTTP|HTTPS|JSON|YAML|CSS|HTML|SVG|PDF|CSV|PNG|JPG|CLI|UI|UX|AI|LLM|RAG|MCP)\b/g,
 	/\b(?:Obsidian|Markdown|GitHub|GitLab|Discord|Reddit|Chrome|Firefox|Safari|Windows|macOS|Linux|iOS|Android)\b/g,
 ];
 
@@ -231,34 +268,16 @@ export function keepsPlaceholders(prepared: string, translated: string): boolean
 	return true;
 }
 
-function buildGlossaryLines(glossary?: string): string[] {
-	const entries = (glossary ?? "")
-		.split(/\r?\n/)
-		.map((line) => line.trim())
-		.filter((line) => line && !line.startsWith("#"))
-		.map((line) => {
-			const separator = line.indexOf("=");
-			if (separator <= 0) return null;
-			const source = line.slice(0, separator).trim();
-			const target = line.slice(separator + 1).trim();
-			return source && target ? `- ${source} => ${target}` : null;
-		})
-		.filter((line): line is string => line !== null);
-	if (entries.length === 0) return [];
-	return ["Glossary (use these translations exactly):", ...entries];
-}
-
 function buildSystemPrompt(
 	targetLang: string,
 	extraPrompt: string,
-	glossary: string | undefined,
 	context: TranslationContext,
 	contextHint?: string
 ): string {
 	const common = [
 		"- Return ONLY a JSON object with the same keys as the input, values replaced by the translation.",
 		"- Preserve placeholders ({name}, %s, {{value}}, {T0}, {B0}), HTML tags, markdown syntax, keyboard shortcuts, URLs and file extensions.",
-		"- Never translate AI model names (GPT-4o, Claude, Gemini, Llama, DeepSeek, Qwen, Ollama), file types/extensions (.md, .canvas, .json, .pdf), acronyms (API, URL, JSON, CSS), product names (Obsidian, GitHub, Windows, macOS) or code identifiers.",
+		"- Never translate AI model names (GPT-4o, Claude, Gemini, Llama, DeepSeek, Qwen, Ollama), file types/extensions (.md, .canvas, .json, .pdf), acronyms (API, URL, JSON, CSS), product names (Obsidian, GitHub, Windows, macOS), plugin names, user-created names/labels or code identifiers.",
 		"- Tokens like {T0}, {T1}, {B0}, {B1} are protected placeholders: copy them unchanged into the translation, keep them in the same order, and never merge or drop them.",
 	];
 	const lines = context === "descriptions"
@@ -275,11 +294,10 @@ function buildSystemPrompt(
 			`Translate every value of the input JSON object into ${targetLang}.`,
 			"Rules:",
 			...common,
-			"- Translate plugin names, feature names and headings into the target language; when the target is Chinese use e.g. Dataview → 数据视图, Templater → 模板, Kanban → 看板. Do not keep an English plugin name unless it has no meaningful translation.",
-			'- Only the word "Obsidian" itself stays unchanged.',
+			"- Keep plugin names unchanged (e.g. Dataview, Templater, Kanban stay as-is). Only translate the surrounding UI labels and descriptions.",
+			"- Keep user-created names and labels unchanged: template names, preset names, custom list items, folder/file names, tags and any user-defined text. Only Obsidian's own UI text should be translated.",
 			"- Keep each translation short enough to fit a settings label.",
 		];
-	lines.push(...buildGlossaryLines(glossary));
 	// 页面上下文用于统一术语，例如当前插件名会让模型保持一致译名。
 	if (contextHint) lines.push(`Page context: ${contextHint}`);
 	if (extraPrompt) lines.push(`Additional instruction: ${extraPrompt}`);
@@ -355,7 +373,7 @@ export async function translateBatch(
 			messages: [
 				{
 					role: "system",
-					content: buildSystemPrompt(targetLang, cfg.extraPrompt, cfg.glossary, context, contextHint),
+					content: buildSystemPrompt(targetLang, cfg.extraPrompt, context, contextHint),
 				},
 				{ role: "user", content: JSON.stringify(input) },
 			],
@@ -443,11 +461,10 @@ export function resolveLangCode(lang: string): string | null {
 	return null;
 }
 
-/** 是否值得尝试 AI 通道：填了 API Key、显式允许无 Key，或指向本地模型服务。 */
+/** 是否值得尝试 AI 通道：填了 API Key，或指向无需鉴权的本地模型服务。 */
 export function isAiUsable(cfg: ApiConfig): boolean {
 	if (!cfg.baseUrl || !cfg.model) return false;
 	if (cfg.apiKey) return true;
-	if (cfg.allowKeyless) return true;
 	return /localhost|127\.0\.0\.1|0\.0\.0\.0/.test(cfg.baseUrl);
 }
 
@@ -488,6 +505,23 @@ export async function translateTexts(
 	const restoreAll = (translations: string[]): string[] =>
 		translations.map((value, index) => restoreOne(index, value));
 
+	// 免费 API 没有 prompt 概念，先用本地占位符保护专业名词，译文返回后再还原。
+	const freeTermItems = texts.map((text) => protectTerms(text));
+	const freePreparedTexts = freeTermItems.map((item) => item.text);
+	const freeRestoreAll = (translations: string[]): string[] =>
+		translations.map((value, index) => {
+			if (!keepsPlaceholders(freeTermItems[index]?.text ?? "", value)) {
+				console.warn(
+					"[settings-page-translator] 免费通道译文缺少占位符，已回退原文",
+					freePreparedTexts[index],
+					texts[index],
+					value
+				);
+				return texts[index] ?? value;
+			}
+			return freeTermItems[index]?.restore(value) ?? value;
+		});
+
 	const failures: string[] = [];
 	ensureNotAborted(shouldAbort);
 
@@ -501,9 +535,9 @@ export async function translateTexts(
 		if (!code) throw new Error("免费接口不支持该目标语言，请使用 AI 接口");
 		if (cfg.provider === "libretranslate") {
 			return {
-				translations: restoreAll(
+				translations: freeRestoreAll(
 					await translateWithLibreTranslate(
-						preparedTexts,
+						freePreparedTexts,
 						code,
 						cfg.libreEndpoint ?? "",
 						cfg.libreApiKey
@@ -514,14 +548,14 @@ export async function translateTexts(
 		}
 		if (cfg.provider === "deepl") {
 			return {
-				translations: restoreAll(
-					await translateWithDeepL(preparedTexts, code, cfg.deeplApiKey ?? "")
+				translations: freeRestoreAll(
+					await translateWithDeepL(freePreparedTexts, code, cfg.deeplApiKey ?? "")
 				),
 				provider: "deepl",
 			};
 		}
-		const translations = await translateWithMyMemory(preparedTexts, code);
-		return { translations: restoreAll(translations), provider: "mymemory" };
+		const translations = await translateWithMyMemory(freePreparedTexts, code);
+		return { translations: freeRestoreAll(translations), provider: "mymemory" };
 	}
 
 	if (isAiUsable(cfg)) {
@@ -541,12 +575,13 @@ export async function translateTexts(
 		}
 	}
 
+	// AI 不可用或失败后降级到 MyMemory：同样使用本地占位符保护专业名词。
 	const code = resolveLangCode(targetLang);
 	if (code) {
 		ensureNotAborted(shouldAbort);
 		try {
 			return {
-				translations: restoreAll(await translateWithMyMemory(preparedTexts, code)),
+				translations: freeRestoreAll(await translateWithMyMemory(freePreparedTexts, code)),
 				provider: "mymemory",
 			};
 		} catch (error) {

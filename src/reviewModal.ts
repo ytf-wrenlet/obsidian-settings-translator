@@ -25,12 +25,17 @@ export class TranslationReviewModal extends Modal {
 	private stateBadges = new Map<string, HTMLElement>();
 	private saveStates = new Map<string, HTMLButtonElement>();
 	private saveVersions = new Map<string, number>();
+	private readonly autoSaveTimers = new Map<string, number>();
 	private filterSelect: HTMLSelectElement | null = null;
 	private masterBox: HTMLInputElement | null = null;
 	private countEl: HTMLElement | null = null;
+	private progressTextEl: HTMLElement | null = null;
+	private progressFillEl: HTMLElement | null = null;
+	private translateProgress: { done: number; total: number } | null = null;
 	private emptyEl: HTMLElement | null = null;
 	private translateButton: HTMLButtonElement | null = null;
 	private retranslateButton: HTMLButtonElement | null = null;
+	private saveButton: HTMLButtonElement | null = null;
 	private stopButton: HTMLButtonElement | null = null;
 	private activePreview: HTMLTextAreaElement | null = null;
 	private cancelToken: { cancelled: boolean } | null = null;
@@ -71,30 +76,26 @@ export class TranslationReviewModal extends Modal {
 		app: App,
 		private readonly plugin: SettingsPageTranslator,
 		private readonly owner: string | null,
-		private readonly onClosed: () => void
+		private readonly onClosed: () => void,
+		/** 可选：只采集并编辑某个控件内的文字。 */
+		private readonly scopeEl: HTMLElement | null = null
 	) {
 		super(app);
 	}
 
 	onOpen(): void {
-		this.titleEl.setText("选译");
+		this.titleEl.setText(this.scopeEl ? "编辑控件译文" : "选译");
 		this.previewCssSizing = typeof CSS !== "undefined" && CSS.supports("field-sizing", "content");
 		// 移动端默认会把弹窗从底部上滑进来；这里关闭打开动画，点击后直接显示。
 		this.containerEl.classList.add("st-no-modal-animation");
 		this.modalEl.classList.add("st-review-modal");
 		this.modalEl.setAttribute("data-st-skip", "");
 		this.contentEl.setAttribute("data-st-skip", "");
-		// 有上次提取的清单时同步渲染，点击后直接看到完整内容；
-		// 只有首次提取或页面结构变化时才显示加载态并重新采集。
-		const cached = this.plugin.peekReviewStrings();
-		if (cached) {
-			this.renderItems(cached);
-		} else {
-			this.modalEl.classList.add("is-loading");
-			this.contentEl.setAttribute("aria-busy", "true");
-			this.renderLoading();
-			void this.render();
-		}
+		// 选译每次实时采集当前页面，先显示加载态再渲染。
+		this.modalEl.classList.add("is-loading");
+		this.contentEl.setAttribute("aria-busy", "true");
+		this.renderLoading();
+		void this.render();
 		this.containerEl.addEventListener("pointerdown", this.closeIntent, true);
 		this.containerEl.addEventListener("keydown", this.closeIntent, true);
 		window.visualViewport?.addEventListener("resize", this.viewportChange);
@@ -141,13 +142,34 @@ export class TranslationReviewModal extends Modal {
 		if (this.previewResizeFrame !== null) window.cancelAnimationFrame(this.previewResizeFrame);
 		this.previewResizeFrame = null;
 		this.pendingPreviewResize.clear();
+		this.flushPendingEdits();
 		this.contentEl.empty();
 		this.resetRowCaches();
 		this.onClosed();
 	}
 
+	/** 关闭前把尚未失焦/尚未自动保存的编辑写入缓存，避免未点别处就丢失修改。 */
+	private flushPendingEdits(): void {
+		let dirty = false;
+		for (const item of this.items) {
+			if (item.skipped) continue;
+			const preview = this.previews.get(item.text);
+			if (!preview) continue;
+			this.clearAutoSave(item.text);
+			const next = preview.value.trim();
+			if (!next) continue;
+			const lang = this.plugin.getTargetLang();
+			if (next === (this.plugin.cache.get(item.text, lang, this.owner) ?? "")) continue;
+			this.plugin.cache.set(item.text, lang, next, this.owner);
+			dirty = true;
+		}
+		if (dirty) void this.plugin.cache.flush();
+	}
+
 	/** 清空行级引用与编辑状态，重绘或刷新时避免指向已移除的 DOM。 */
 	private resetRowCaches(): void {
+		for (const timer of this.autoSaveTimers.values()) window.clearTimeout(timer);
+		this.autoSaveTimers.clear();
 		this.items = [];
 		this.boxes.clear();
 		this.previews.clear();
@@ -159,9 +181,13 @@ export class TranslationReviewModal extends Modal {
 		this.filterSelect = null;
 		this.masterBox = null;
 		this.countEl = null;
+		this.progressTextEl = null;
+		this.progressFillEl = null;
+		this.translateProgress = null;
 		this.emptyEl = null;
 		this.translateButton = null;
 		this.retranslateButton = null;
+		this.saveButton = null;
 		this.stopButton = null;
 		this.activePreview = null;
 		this.pendingPreviewResize.clear();
@@ -180,7 +206,7 @@ export class TranslationReviewModal extends Modal {
 		this.modalEl.classList.add("is-loading");
 		this.contentEl.setAttribute("aria-busy", "true");
 		this.renderLoading();
-		await this.render(true);
+		await this.render();
 	}
 
 	/** 采集开始前的占位：让弹窗立即可见，并用动画说明正在处理。 */
@@ -189,7 +215,10 @@ export class TranslationReviewModal extends Modal {
 		contentEl.empty();
 		const box = contentEl.createDiv({ cls: "st-review-loading" });
 		box.createDiv({ cls: "st-review-spinner", attr: { "aria-hidden": "true" } });
-		box.createDiv({ cls: "st-review-loading-title", text: "正在整理当前页面的原文…" });
+		box.createDiv({
+			cls: "st-review-loading-title",
+			text: this.scopeEl ? "正在整理该控件内的原文…" : "正在整理当前页面的原文…",
+		});
 		this.loadingDescEl = box.createDiv({
 			cls: "st-review-loading-desc",
 			text: "内容较多时需要稍等片刻，完成后会按状态列在这里。",
@@ -201,21 +230,21 @@ export class TranslationReviewModal extends Modal {
 		this.loadingDescEl.textContent = `已扫描 ${scanned.toLocaleString()} 个文本节点…`;
 	}
 
-	private async render(force = false): Promise<void> {
+	private async render(): Promise<void> {
 		// 让加载态先完成一次绘制，再开始遍历。
 		await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
 		if (this.closing) return;
 		const items = await this.plugin.collectPageStrings(
 			(scanned) => this.updateLoadingProgress(scanned),
 			() => this.closing,
-			force
+			this.scopeEl
 		);
 		if (this.closing) return;
 		this.loadingDescEl = null;
 		this.renderItems(items);
 	}
 
-	/** 把采集结果或上次保存的清单渲染成列表；快照命中时同步执行，不显示加载态。 */
+	/** 把采集结果渲染成列表。 */
 	private renderItems(items: ReviewString[] | null): void {
 		if (this.closing) return;
 		const { contentEl } = this;
@@ -285,7 +314,12 @@ export class TranslationReviewModal extends Modal {
 		this.renderRowsChunked(listEl, items, ++this.renderGeneration);
 
 		const footer = contentEl.createDiv({ cls: "st-review-footer" });
-		this.countEl = footer.createSpan({ cls: "st-review-count", text: "" });
+		const footerInfo = footer.createDiv({ cls: "st-review-footer-info" });
+		this.countEl = footerInfo.createSpan({ cls: "st-review-count", text: "" });
+		const progress = footerInfo.createDiv({ cls: "st-review-progress" });
+		const progressTrack = progress.createDiv({ cls: "st-review-progress-track" });
+		this.progressFillEl = progressTrack.createDiv({ cls: "st-review-progress-fill" });
+		this.progressTextEl = progress.createSpan({ cls: "st-review-progress-text", text: "" });
 		const footerActions = footer.createDiv({ cls: "st-review-footer-actions" });
 		this.stopButton = footerActions.createEl("button", {
 			cls: "st-review-stop",
@@ -293,6 +327,12 @@ export class TranslationReviewModal extends Modal {
 			attr: { type: "button" },
 		});
 		this.stopButton.addEventListener("click", () => this.requestStop());
+		this.saveButton = footerActions.createEl("button", {
+			text: "保存",
+			cls: "st-review-save",
+			attr: { type: "button", title: "保存当前编辑的译文到本地缓存文件" },
+		});
+		this.saveButton.addEventListener("click", () => void this.saveAllEdits());
 		this.retranslateButton = footerActions.createEl("button", {
 			text: "重译选中",
 			cls: "st-review-retranslate",
@@ -357,6 +397,14 @@ export class TranslationReviewModal extends Modal {
 		originalHeader.createSpan({ cls: "st-review-field-label", text: "原文" });
 		const badge = originalHeader.createSpan({ cls: "st-review-state" });
 		this.stateBadges.set(item.text, badge);
+		// 保存状态紧跟在「已翻译 / 未翻译」旁边，避免在译文列右侧单独占一行显得悬空。
+		const saveState = document.createElement("button");
+		saveState.type = "button";
+		saveState.className = "st-review-save-state";
+		saveState.disabled = true;
+		saveState.setAttribute("aria-live", "polite");
+		originalHeader.appendChild(saveState);
+		this.saveStates.set(item.text, saveState);
 		const skipBtn = document.createElement("button");
 		skipBtn.type = "button";
 		skipBtn.className = "st-review-skip";
@@ -368,17 +416,6 @@ export class TranslationReviewModal extends Modal {
 		originalField.createDiv({ cls: "st-review-original", text: item.text });
 
 		const editField = row.createDiv({ cls: "st-review-field st-review-field-translation" });
-		const editHeader = editField.createDiv({ cls: "st-review-field-header" });
-		editHeader.createSpan({ cls: "st-review-field-label", text: "译文" });
-		const meta = editHeader.createDiv({ cls: "st-review-edit-meta" });
-		const saveState = document.createElement("button");
-		saveState.type = "button";
-		saveState.className = "st-review-save-state";
-		saveState.disabled = true;
-		saveState.setAttribute("aria-live", "polite");
-		meta.appendChild(saveState);
-		this.saveStates.set(item.text, saveState);
-
 		const preview = editField.createEl("textarea", { cls: "st-review-preview" });
 		preview.rows = 1;
 		preview.value = item.skipped ? "" : item.cached ?? "";
@@ -390,8 +427,10 @@ export class TranslationReviewModal extends Modal {
 			this.saveVersions.set(item.text, (this.saveVersions.get(item.text) ?? 0) + 1);
 			this.setSaveState(item.text, "dirty");
 			this.resizePreview(preview);
+			this.scheduleAutoSave(item, preview);
 		});
 		preview.addEventListener("blur", () => {
+			this.clearAutoSave(item.text);
 			this.endPreviewEditing(preview);
 			void this.saveEditedTranslation(item, preview);
 		});
@@ -530,10 +569,64 @@ export class TranslationReviewModal extends Modal {
 		});
 	}
 
+	/** 编辑停顿后自动保存，避免必须点击别处失焦才写入缓存。 */
+	private scheduleAutoSave(item: ReviewString, preview: HTMLTextAreaElement): void {
+		this.clearAutoSave(item.text);
+		const timer = window.setTimeout(() => {
+			this.autoSaveTimers.delete(item.text);
+			if (this.closing || item.skipped) return;
+			void this.saveEditedTranslation(item, preview, false, true);
+		}, 1200);
+		this.autoSaveTimers.set(item.text, timer);
+	}
+
+	private clearAutoSave(text: string): void {
+		const timer = this.autoSaveTimers.get(text);
+		if (timer !== undefined) window.clearTimeout(timer);
+		this.autoSaveTimers.delete(text);
+	}
+
+	/** 页脚「保存」：把所有编辑框里的改动集中写入缓存文件。 */
+	private async saveAllEdits(): Promise<void> {
+		const lang = this.plugin.getTargetLang();
+		let saved = 0;
+		let changed = false;
+		for (const item of this.items) {
+			if (item.skipped) continue;
+			const preview = this.previews.get(item.text);
+			if (!preview) continue;
+			this.clearAutoSave(item.text);
+			const next = preview.value.trim();
+			const previous = this.plugin.cache.get(item.text, lang, this.owner) ?? "";
+			if (next === previous) continue;
+			if (!next) {
+				preview.value = previous;
+				this.resizePreview(preview);
+				continue;
+			}
+			this.plugin.cache.set(item.text, lang, next, this.owner);
+			item.cached = next;
+			this.plugin.applyEditedTranslation(item.text, lang, this.owner);
+			this.refreshRowState(item);
+			this.setSaveState(item.text, "saved");
+			const box = this.boxes.get(item.text);
+			if (box) box.checked = false;
+			saved += 1;
+			changed = true;
+		}
+		if (!(await this.plugin.cache.flush())) {
+			new Notice("保存失败：本地缓存写入失败");
+			return;
+		}
+		if (changed) this.applyFilters();
+		new Notice(saved > 0 ? `已保存 ${saved} 条译文` : "译文已保存");
+	}
+
 	private async saveEditedTranslation(
 		item: ReviewString,
 		preview: HTMLTextAreaElement,
-		force = false
+		force = false,
+		auto = false
 	): Promise<void> {
 		if (item.skipped) return;
 		const key = item.text;
@@ -566,7 +659,9 @@ export class TranslationReviewModal extends Modal {
 			if (box) box.checked = false;
 			this.refreshRowState(item);
 			this.setSaveState(key, "saved");
-			this.applyFilters();
+			// 自动保存时不立即重跑筛选，避免正在输入时整行被筛走。
+			if (auto) this.updateProgress();
+			else this.applyFilters();
 		} catch (error) {
 			if (this.saveVersions.get(key) !== version) return;
 			console.error("[settings-page-translator] 保存人工译文失败", error);
@@ -648,7 +743,30 @@ export class TranslationReviewModal extends Modal {
 			const hasCached = selectedItems.some((item) => !item.skipped && !!item.cached);
 			this.retranslateButton.disabled = this.translating || this.renderingRows || !hasCached;
 		}
+		if (this.saveButton) {
+			this.saveButton.disabled = this.translating || this.renderingRows;
+		}
 		this.updateMaster();
+		this.updateProgress();
+	}
+
+	/** 底部进度条：展示当前清单的已译比例；批量翻译时改为显示本轮进度。 */
+	private updateProgress(): void {
+		const counts = this.stats();
+		const total = counts.all;
+		let percent = total > 0 ? Math.round((counts.cached / total) * 100) : 0;
+		let text = `已译 ${counts.cached} / ${total}（${percent}%）`;
+		if (counts.skipped > 0) text += ` · 已忽略 ${counts.skipped}`;
+		if (this.translating && this.translateProgress) {
+			const { done, total: batchTotal } = this.translateProgress;
+			const batchPercent = batchTotal > 0
+				? Math.min(100, Math.round((done / batchTotal) * 100))
+				: 0;
+			text = `正在翻译 ${done} / ${batchTotal}（${batchPercent}%）`;
+			percent = batchPercent;
+		}
+		if (this.progressTextEl) this.progressTextEl.textContent = text;
+		if (this.progressFillEl) this.progressFillEl.style.width = `${percent}%`;
 	}
 
 	private updateMaster(): void {
@@ -701,20 +819,29 @@ export class TranslationReviewModal extends Modal {
 
 		const token = { cancelled: false };
 		this.cancelToken = token;
+		this.translateProgress = { done: 0, total: texts.length };
 		this.setTranslating(true);
 
 		try {
-			const result = await this.plugin.translateForReview(texts, token, force);
+			const result = await this.plugin.translateForReview(
+				texts,
+				token,
+				force,
+				(done, total) => {
+					this.translateProgress = { done, total };
+					this.updateProgress();
+				}
+			);
 			const lang = this.plugin.getTargetLang();
 			for (const item of eligibleItems) {
-				const translated = this.plugin.cache.get(item.text, lang);
+				const translated = this.plugin.cache.get(item.text, lang, this.owner);
 				if (!translated) continue;
 				item.cached = translated;
 				// 正在编辑的输入框不被批量结果覆盖。
 				if (this.activePreview !== this.previews.get(item.text)) {
 					this.refreshRowState(item);
 				}
-				this.setSaveState(item.text, "idle");
+				this.setSaveState(item.text, "saved");
 				const box = this.boxes.get(item.text);
 				if (box) box.checked = false;
 			}
@@ -728,6 +855,7 @@ export class TranslationReviewModal extends Modal {
 			new Notice(`翻译失败：${message}`);
 		} finally {
 			this.cancelToken = null;
+			this.translateProgress = null;
 			this.setTranslating(false);
 			this.applyFilters();
 		}

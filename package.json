@@ -1,6 +1,6 @@
 {
 	"name": "obsidian-settings-page-translator",
-	"version": "2.14.8",
+	"version": "3.1.2",
 	"description": "Translate third-party plugin settings and dialogs into your preferred language, with an inline translation editor and local cache.",
 	"main": "main.js",
 	"scripts": {

@@ -2,10 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CACHE_IMPORT_MAX_TEXT, CACHE_TTL_DAYS, TranslationCache } from "../src/cache";
 
 const DIR = ".obsidian/settings-page-translator-cache";
-const PLUGINS = `${DIR}/plugins`;
-const REVIEW = `${DIR}/review`;
-const LEGACY = ".obsidian/settings-page-translator-cache.json";
-const GLOBAL_FILE = `${PLUGINS}/_global.json`;
+const langFile = (owner: string, lang = "简体中文") => `${DIR}/${owner}@${lang}.json`;
+const GLOBAL_FILE = langFile("_global");
 
 class MemoryAdapter {
 	files: Record<string, string> = {};
@@ -58,23 +56,16 @@ afterEach(() => {
 	vi.unstubAllGlobals();
 });
 
-describe("TranslationCache 按插件分文件", () => {
-	it("迁移旧单文件，并且只写入发生变化的插件文件", async () => {
+describe("TranslationCache 按插件分文件、平铺在缓存根目录", () => {
+	it("译文直接写在缓存根目录，且只写入发生变化的插件文件", async () => {
 		const adapter = new MemoryAdapter();
-		adapter.files[LEGACY] = JSON.stringify({
-			version: 2,
-			entries: {
-				"简体中文": { hello: "你好" },
-				English: { "你好": "hello" },
-			},
-			skip: ["Keep"],
-		});
 		const cache = new TranslationCache(makePlugin(adapter));
-		await cache.load();
+		cache.set("hello", "简体中文", "你好");
+		await cache.flush();
 		expect(cache.get("hello", "简体中文")).toBe("你好");
-		expect(cache.isSkipped("Keep")).toBe(true);
-		expect(adapter.files[`${DIR}/index.json`]).toBeDefined();
 		expect(adapter.files[GLOBAL_FILE]).toBeDefined();
+		// 缓存根目录下没有 plugins/ 等子目录，文件平铺保存。
+		expect(Object.keys(adapter.files).every((path) => !path.includes("/plugins/"))).toBe(true);
 
 		adapter.written = [];
 		cache.set("world", "简体中文", "世界");
@@ -82,26 +73,26 @@ describe("TranslationCache 按插件分文件", () => {
 		expect(adapter.written).toEqual([GLOBAL_FILE]);
 	});
 
-	it("迁移旧语言分片并保留插件归属", async () => {
+	it("写盘的译文文件使用缩进排版，便于直接打开阅读和修改", async () => {
 		const adapter = new MemoryAdapter();
-		adapter.files[`${DIR}/${encodeURIComponent("简体中文")}.json`] = JSON.stringify({
-			version: 2,
-			lang: "简体中文",
-			entries: { Save: "保存", Query: "查询" },
-			owners: { Query: "dataview" },
-			used: { Save: Date.now() },
-		});
 		const cache = new TranslationCache(makePlugin(adapter));
-		await cache.load();
+		cache.set("Save", "简体中文", "保存");
+		cache.set("Query", "简体中文", "查询");
+		await cache.flush();
+		const content = adapter.files[GLOBAL_FILE];
+		// 不再是挤在一行的紧凑 JSON：包含换行和 Tab 缩进，且能被正常解析。
+		expect(content).toContain("\n\t");
+		const parsed = JSON.parse(content);
+		expect(parsed.lang).toBe("简体中文");
+		expect(parsed.entries.Save).toBe("保存");
+		expect(content).toBe(JSON.stringify(parsed, null, "\t"));
 
-		expect(cache.get("Save", "简体中文", "dataview")).toBe("保存");
-		expect(cache.get("Query", "简体中文", "dataview")).toBe("查询");
-		expect(cache.get("Query", "简体中文", "quickadd")).toBeUndefined();
-		expect(adapter.files[`${PLUGINS}/dataview.json`]).toBeDefined();
-		expect(adapter.files[GLOBAL_FILE]).toBeDefined();
+		const reloaded = new TranslationCache(makePlugin(adapter));
+		await reloaded.load();
+		expect(reloaded.get("Query", "简体中文")).toBe("查询");
 	});
 
-	it("可以从插件文件重新加载译文和忽略名单", async () => {
+	it("可以从根目录的插件文件重新加载译文；忽略名单不落在缓存目录", async () => {
 		const adapter = new MemoryAdapter();
 		const plugin = makePlugin(adapter);
 		const first = new TranslationCache(plugin);
@@ -112,7 +103,8 @@ describe("TranslationCache 按插件分文件", () => {
 		const second = new TranslationCache(plugin);
 		await second.load();
 		expect(second.get("Save", "简体中文")).toBe("保存");
-		expect(second.isSkipped("Version")).toBe(true);
+		// 忽略名单的持久化源是插件数据 settings.ignoredStrings，缓存不负责重载它。
+		expect(second.isSkipped("Version")).toBe(false);
 		expect(second.count()).toBe(1);
 	});
 
@@ -139,8 +131,8 @@ describe("TranslationCache 按插件分文件", () => {
 		expect(cache.getActiveOwner()).toBe("quickadd");
 
 		await cache.flush();
-		expect(adapter.files[`${PLUGINS}/dataview.json`]).toBeDefined();
-		expect(adapter.files[`${PLUGINS}/quickadd.json`]).toBeDefined();
+		expect(adapter.files[langFile("dataview")]).toBeDefined();
+		expect(adapter.files[langFile("quickadd")]).toBeDefined();
 		expect(adapter.files[GLOBAL_FILE]).toBeDefined();
 	});
 
@@ -164,7 +156,7 @@ describe("TranslationCache 按插件分文件", () => {
 		expect(reloaded.get("Query", "简体中文", "dataview")).toBe("查询");
 	});
 
-	it("清空译文时写空插件文件，但保留忽略名单", async () => {
+	it("清空译文时移除缓存文件，忽略名单保留在内存且不落盘", async () => {
 		const adapter = new MemoryAdapter();
 		const plugin = makePlugin(adapter);
 		const cache = new TranslationCache(plugin);
@@ -173,10 +165,8 @@ describe("TranslationCache 按插件分文件", () => {
 		await cache.flush();
 		await cache.clear();
 
-		const file = JSON.parse(adapter.files[GLOBAL_FILE]);
-		const index = JSON.parse(adapter.files[`${DIR}/index.json`]);
-		expect(file.entries).toEqual({});
-		expect(index.skip).toEqual(["Version"]);
+		expect(adapter.files[GLOBAL_FILE]).toBeUndefined();
+		expect(cache.isSkipped("Version")).toBe(true);
 		expect(cache.count()).toBe(0);
 	});
 
@@ -187,7 +177,7 @@ describe("TranslationCache 按插件分文件", () => {
 		cache.set("Save", "简体中文", "保存");
 		await cache.flush();
 		const file = JSON.parse(adapter.files[GLOBAL_FILE]);
-		expect(typeof file.used?.["简体中文"]?.Save).toBe("number");
+		expect(typeof file.used?.Save).toBe("number");
 
 		const now = Date.now();
 		const later = now + (CACHE_TTL_DAYS + 1) * 24 * 60 * 60 * 1000;
@@ -205,14 +195,14 @@ describe("TranslationCache 按插件分文件", () => {
 		cache.set("Save", "简体中文", "保存");
 		await cache.flush();
 		const file = JSON.parse(adapter.files[GLOBAL_FILE]);
-		file.used["简体中文"].Save = Date.now() - (CACHE_TTL_DAYS + 1) * 24 * 60 * 60 * 1000;
+		file.used.Save = Date.now() - (CACHE_TTL_DAYS + 1) * 24 * 60 * 60 * 1000;
 		adapter.files[GLOBAL_FILE] = JSON.stringify(file);
 
 		const reloaded = new TranslationCache(plugin);
 		await reloaded.load();
 		expect(reloaded.count()).toBe(0);
-		// 清理结果在 load() 内已经写回，不必等下一次翻译。
-		expect(JSON.parse(adapter.files[GLOBAL_FILE]).entries).toEqual({});
+		// 清理结果在 load() 内已经写回：空缓存文件被移除，不必等下一次翻译。
+		expect(adapter.files[GLOBAL_FILE]).toBeUndefined();
 	});
 
 	it("导入时跳过超长或非字符串缓存", async () => {
@@ -249,41 +239,149 @@ describe("TranslationCache 按插件分文件", () => {
 		await cache.flush();
 		adapter.written = [];
 
-		const removed = await cache.removeMany(["Save", "Query", "Missing"], "简体中文");
-		expect(removed).toBe(2);
-		expect(cache.count()).toBe(0);
+		const removed = await cache.removeMany(["Save", "Missing"], "简体中文");
+		expect(removed).toBe(1);
+		expect(cache.count()).toBe(1);
 		expect(adapter.written).toEqual([GLOBAL_FILE]);
+
+		adapter.written = [];
+		expect(await cache.removeMany(["Query"], "简体中文")).toBe(1);
+		// 全部删除后不保留空文件，目录保持干净。
+		expect(adapter.files[GLOBAL_FILE]).toBeUndefined();
 	});
 
-	it("选译快照按插件分别保存并可重新读取", async () => {
+	it("动态日期时间按模板缓存，时间变化后本地回填并随文件持久化", async () => {
 		const adapter = new MemoryAdapter();
 		const plugin = makePlugin(adapter);
 		const cache = new TranslationCache(plugin);
-		await cache.saveReviewSnapshot("dataview", {
-			signature: "sig-1",
-			savedAt: 123,
-			items: [
-				{ text: "Save", kind: "text" },
-				{ text: "OK", kind: "option" },
-			],
-		});
+		const template = "Currently: {V0} {V1} - {V2} {V3}, {V4}";
+		const translated = "当前：{V1} {V0} - {V4}年{V2}月{V3}日";
+		cache.setTemplate(template, "简体中文", translated, "dataview");
 
-		expect(adapter.files[`${REVIEW}/dataview.json`]).toBeDefined();
-		// 保存后立即可同步读取，不用等磁盘。
-		expect(cache.getReviewSnapshot("dataview")?.signature).toBe("sig-1");
+		expect(cache.get("Currently: 5:04 下午 - 12 20, 2026", "简体中文", "dataview")).toBe(
+			"当前：下午 5:04 - 2026年12月20日"
+		);
+		expect(cache.get("Currently: 10:15 上午 - 12 21, 2026", "简体中文", "dataview")).toBe(
+			"当前：上午 10:15 - 2026年12月21日"
+		);
+		// 模板与普通译文一样按插件隔离。
+		expect(cache.get("Currently: 5:04 下午 - 12 20, 2026", "简体中文", "quickadd")).toBeUndefined();
+
+		await cache.flush();
 		const reloaded = new TranslationCache(plugin);
 		await reloaded.load();
-		// 启动时读入内存，首次打开选译即可同步命中。
-		expect(reloaded.getReviewSnapshot("dataview")?.items).toHaveLength(2);
-		const saved = await reloaded.loadReviewSnapshot("dataview");
-		expect(saved).toEqual({
-			signature: "sig-1",
-			savedAt: 123,
-			items: [
-				{ text: "Save", kind: "text" },
-				{ text: "OK", kind: "option" },
-			],
+		expect(reloaded.get("Currently: 11:59 下午 - 12 31, 2026", "简体中文", "dataview")).toBe(
+			"当前：下午 11:59 - 2026年12月31日"
+		);
+
+		// 缺失占位符的译文拒绝写入模板缓存。
+		reloaded.setTemplate("Currently: {V0}", "简体中文", "当前：", "quickadd");
+		expect(reloaded.getTemplate("Currently: {V0}", "简体中文", "quickadd")).toBeUndefined();
+
+		// 强制重译 / 批量删除时同步失效模板。
+		await reloaded.removeMany([template], "简体中文", "dataview");
+		expect(reloaded.get("Currently: 5:04 下午 - 12 20, 2026", "简体中文", "dataview")).toBeUndefined();
+	});
+
+	it("不同语言分别保存为独立文件，互不干扰", async () => {
+		const adapter = new MemoryAdapter();
+		const cache = new TranslationCache(makePlugin(adapter));
+		cache.set("Save", "简体中文", "保存", "dataview");
+		cache.set("Save", "English", "Save now", "dataview");
+		await cache.flush();
+		expect(adapter.files[langFile("dataview", "简体中文")]).toBeDefined();
+		expect(adapter.files[langFile("dataview", "English")]).toBeDefined();
+		expect(adapter.files[langFile("dataview")]).not.toBe(langFile("dataview", "English"));
+		expect(Object.keys(adapter.files)).toHaveLength(2);
+
+		cache.set("Query", "English", "Query now", "dataview");
+		adapter.written = [];
+		await cache.flush();
+		// 只重写发生变化的那一种语言。
+		expect(adapter.written).toEqual([langFile("dataview", "English")]);
+
+		const reloaded = new TranslationCache(makePlugin(adapter));
+		await reloaded.load();
+		expect(reloaded.get("Save", "简体中文", "dataview")).toBe("保存");
+		expect(reloaded.get("Query", "English", "dataview")).toBe("Query now");
+	});
+
+	it("非当前版本的缓存文件会被忽略", async () => {
+		const adapter = new MemoryAdapter();
+		const oldPath = `${DIR}/old.json`;
+		adapter.files[oldPath] = JSON.stringify({
+			version: 1,
+			pluginId: "dataview",
+			entries: { "简体中文": { Save: "保存" } },
 		});
-		expect(await reloaded.loadReviewSnapshot("quickadd")).toBeNull();
+		const cache = new TranslationCache(makePlugin(adapter));
+		await cache.load();
+		expect(cache.get("Save", "简体中文", "dataview")).toBeUndefined();
+		expect(cache.count()).toBe(0);
+	});
+
+	it("可按语言或按插件清理缓存，并统计语言与归属", async () => {
+		const adapter = new MemoryAdapter();
+		const cache = new TranslationCache(makePlugin(adapter));
+		cache.set("Save", "简体中文", "保存", "dataview");
+		cache.set("Query", "简体中文", "查询", "dataview");
+		cache.set("Note", "简体中文", "笔记", "quickadd");
+		cache.set("Save", "English", "Save now", "dataview");
+		await cache.flush();
+
+		expect(cache.availableLanguages()).toEqual(["English", "简体中文"]);
+		expect(cache.ownersFor("简体中文")).toEqual([
+			{ owner: "dataview", count: 2 },
+			{ owner: "quickadd", count: 1 },
+		]);
+		expect(cache.listOwners().sort()).toEqual(["dataview", "quickadd"]);
+
+		// 按语言清理只影响该语言。
+		expect(await cache.clearLanguage("English")).toBe(1);
+		expect(cache.get("Save", "English", "dataview")).toBeUndefined();
+		expect(cache.get("Save", "简体中文", "dataview")).toBe("保存");
+		expect(adapter.files[langFile("dataview", "English")]).toBeUndefined();
+
+		// 按插件清理该插件的全部语言。
+		cache.set("Save", "English", "Save now", "dataview");
+		await cache.flush();
+		expect(await cache.clearOwner("dataview")).toBe(3);
+		expect(cache.get("Save", "简体中文", "dataview")).toBeUndefined();
+		expect(cache.get("Save", "English", "dataview")).toBeUndefined();
+		expect(adapter.files[langFile("dataview")]).toBeUndefined();
+		expect(adapter.files[langFile("dataview", "English")]).toBeUndefined();
+		expect(cache.get("Note", "简体中文", "quickadd")).toBe("笔记");
+	});
+
+	it("写盘期间新增的译文不会被并发 flush 吞掉", async () => {
+		const adapter = new MemoryAdapter();
+		const originalWrite = adapter.write.bind(adapter);
+		let release: (() => void) | null = null;
+		let started!: () => void;
+		const writeStarted = new Promise<void>((resolve) => {
+			started = resolve;
+		});
+		let holdFirst = true;
+		adapter.write = async (path, content) => {
+			if (path === GLOBAL_FILE && holdFirst) {
+				holdFirst = false;
+				await new Promise<void>((resolve) => {
+					release = resolve;
+					started();
+				});
+			}
+			await originalWrite(path, content);
+		};
+		const cache = new TranslationCache(makePlugin(adapter));
+		cache.set("Save", "简体中文", "保存");
+		const first = cache.flush();
+		await writeStarted;
+		// 第一次写盘尚未结束时又新增条目：必须在下一轮 flush 写入，不能因脏标记被清掉而丢失。
+		cache.set("Query", "简体中文", "查询");
+		release?.();
+		expect(await first).toBe(true);
+		await cache.flush();
+		const parsed = JSON.parse(adapter.files[GLOBAL_FILE]);
+		expect(parsed.entries).toEqual({ Save: "保存", Query: "查询" });
 	});
 });

@@ -1,13 +1,18 @@
 import type { Plugin } from "obsidian";
+import {
+	applyDynamicTemplate,
+	buildDynamicTemplate,
+	keepsDynamicPlaceholders,
+} from "./dynamicText";
 
 type CacheBucket = Record<string, string>;
 type CacheData = Record<string, CacheBucket>;
 
-/** 没有插件归属的译文（旧缓存、备份或无法识别来源的页面）。 */
+/** 没有插件归属的译文（备份或无法识别来源的页面）。 */
 const GLOBAL_OWNER = "_global";
 
 /** 提示词或译文语义改变时递增；忽略名单不受版本升级影响。 */
-const CACHE_VERSION = 3;
+const CACHE_VERSION = 4;
 
 /** 最多保留的译文条数；超出后按最近使用时间淘汰。 */
 export const CACHE_MAX_ENTRIES = 20000;
@@ -19,64 +24,58 @@ const CACHE_TTL_MS = CACHE_TTL_DAYS * 24 * 60 * 60 * 1000;
 /** 使用时间至少每天持久化一次，避免长期使用仍被误判为过期。 */
 const USAGE_PERSIST_MS = 24 * 60 * 60 * 1000;
 
-interface LegacyCacheFile {
-	version?: number;
-	entries?: CacheData;
-	skip?: string[];
-}
-
-interface CacheIndex {
-	version: number;
-	/** 全局忽略名单；插件专属名单保存在各自的插件规则里。 */
-	skip: string[];
-}
-
-/** 旧版按语言分片，仅用于升级迁移。 */
-interface LegacyShard {
-	version: number;
-	lang: string;
-	entries: CacheBucket;
-	owners?: Record<string, string>;
-	used?: Record<string, number>;
-}
-
-/** 新版按插件分文件，一个文件内包含该插件的全部目标语言。 */
+/** 一个插件的一种目标语言一个 JSON 文件。 */
 interface CacheFile {
 	version: number;
 	pluginId: string;
-	entries: CacheData;
-	used: Record<string, Record<string, number>>;
+	lang: string;
+	entries: CacheBucket;
+	/** 原文 -> 最近使用时间戳。 */
+	used: Record<string, number>;
+	/** 动态文本模板缓存：原文模板 -> 译文模板（含 {V0} 等占位符）。 */
+	templates?: CacheBucket;
 }
 
-export interface ReviewSnapshotItem {
-	text: string;
-	kind: "text" | "option";
+/** 语言名用作文件名时替换掉各平台不允许的字符，保持中文等可读。 */
+export function langFileStem(lang: string): string {
+	const safe = lang
+		.replace(/[\\/:*?"<>|\u0000-\u001f]/g, "_")
+		.replace(/\s+/g, " ")
+		.trim()
+		.replace(/[. ]+$/g, "");
+	return safe || "unknown";
 }
 
-export interface ReviewSnapshotData {
-	signature: string;
-	savedAt: number;
-	items: ReviewSnapshotItem[];
+function cleanBucket(raw: unknown): CacheBucket {
+	const clean: CacheBucket = {};
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return clean;
+	for (const [text, translation] of Object.entries(raw as Record<string, unknown>)) {
+		if (typeof translation === "string") clean[text] = translation;
+	}
+	return clean;
 }
 
 /**
- * 译文缓存按插件分文件保存，同一插件内再按目标语言分桶。
- * 查询默认使用最近一次 activate() 设置的插件；找不到时只回退到无归属的通用缓存。
+ * 译文缓存按「插件 + 目标语言」分文件、平铺在缓存根目录：
+ * settings-page-translator-cache/<插件ID>@<语言>.json，每个文件内为平铺的原文 -> 译文。
+ * 查询默认使用最近一次 activate() 设置的插件；找不到时回退到无归属的通用缓存。
+ * 忽略名单保存在插件数据 settings.ignoredStrings，不落在缓存目录。
  */
 export class TranslationCache {
 	/** 插件 ID -> 目标语言 -> 原文 -> 译文。 */
 	private buckets = new Map<string, CacheData>();
+	/** 插件 ID -> 目标语言 -> 动态文本模板 -> 译文模板。 */
+	private templates = new Map<string, CacheData>();
 	/** 插件 ID -> 目标语言 -> 译文 -> 引用次数。 */
 	private valueCounts = new Map<string, Map<string, Map<string, number>>>();
 	/** 插件 ID -> 目标语言 -> 原文 -> 最近使用时间戳。 */
 	private lastUsed = new Map<string, Map<string, Map<string, number>>>();
 	private skipSet = new Set<string>();
 	private saveTimer: number | null = null;
-	/** 各插件最近一次选译清单，启动时读入，打开选译可直接同步取用。 */
-	private readonly reviewSnapshots = new Map<string, ReviewSnapshotData>();
-	/** 需要写盘的插件文件。 */
-	private readonly dirtyOwners = new Set<string>();
-	private indexDirty = false;
+	/** 需要写盘的文件，键为 `插件ID\0语言`。 */
+	private readonly dirty = new Set<string>();
+	/** 串行化写盘，避免重叠 flush 用旧快照覆盖新内容。 */
+	private flushQueue: Promise<void> = Promise.resolve();
 	private activeOwner = GLOBAL_OWNER;
 
 	constructor(private readonly plugin: Plugin) {}
@@ -86,33 +85,21 @@ export class TranslationCache {
 		return `${this.plugin.app.vault.configDir}/settings-page-translator-cache`;
 	}
 
-	private get pluginsDir(): string {
-		return `${this.cacheDir}/plugins`;
-	}
-
-	private get reviewDir(): string {
-		return `${this.cacheDir}/review`;
-	}
-
-	private get legacyFilePath(): string {
-		return `${this.plugin.app.vault.configDir}/settings-page-translator-cache.json`;
-	}
-
-	private get indexPath(): string {
-		return `${this.cacheDir}/index.json`;
-	}
-
 	/** 设置页显示的缓存位置。 */
 	get filePath(): string {
-		return `${this.pluginsDir}/`;
+		return `${this.cacheDir}/`;
 	}
 
-	private pluginPath(owner: string): string {
-		return `${this.pluginsDir}/${encodeURIComponent(owner)}.json`;
+	private filePathFor(owner: string, lang: string): string {
+		return `${this.cacheDir}/${encodeURIComponent(owner)}@${langFileStem(lang)}.json`;
 	}
 
-	private reviewPath(owner: string): string {
-		return `${this.reviewDir}/${encodeURIComponent(owner)}.json`;
+	private static dirtyKey(owner: string, lang: string): string {
+		return `${owner}\u0000${lang}`;
+	}
+
+	private markDirty(owner: string, lang: string): void {
+		this.dirty.add(TranslationCache.dirtyKey(owner, lang));
 	}
 
 	private normalizeOwner(owner?: string | null): string {
@@ -136,108 +123,64 @@ export class TranslationCache {
 	async load(): Promise<void> {
 		const adapter = this.plugin.app.vault.adapter;
 		try {
-			if (await adapter.exists(this.pluginsDir)) {
+			if (await adapter.exists(this.cacheDir)) {
 				await this.loadPluginFiles();
-			} else if (await adapter.exists(this.cacheDir)) {
-				await this.migrateShards();
-			} else if (await adapter.exists(this.legacyFilePath)) {
-				await this.migrateLegacyFile();
 			}
 			this.rebuildValues();
 			this.pruneExpired();
-			await this.loadReviewSnapshots();
-			// 清理结果立即落盘，避免每次启动重复清理同一批过期条目。
-			if (this.dirtyOwners.size > 0) await this.flush();
+			// 过期条目清理结果立即写盘，避免每次启动重复处理同一批数据。
+			if (this.dirty.size > 0) await this.flush();
 		} catch (error) {
 			console.error("[settings-page-translator] 读取缓存失败", error);
 		}
 	}
 
-	private async readSkipList(): Promise<void> {
-		const adapter = this.plugin.app.vault.adapter;
-		if (!(await adapter.exists(this.indexPath))) return;
-		try {
-			const index = JSON.parse(await adapter.read(this.indexPath)) as Partial<CacheIndex>;
-			this.skipSet = new Set(index.skip ?? []);
-		} catch (error) {
-			console.error("[settings-page-translator] 读取缓存索引失败", error);
-		}
-	}
-
+	/** 读取缓存根目录下按插件与语言保存的译文文件；其他文件（如手工放置的 JSON）一律跳过。 */
 	private async loadPluginFiles(): Promise<void> {
 		const adapter = this.plugin.app.vault.adapter;
-		await this.readSkipList();
-		const listed = await adapter.list(this.pluginsDir);
-		for (const path of listed.files) {
-			if (!path.endsWith(".json")) continue;
+		const listed = await adapter.list(this.cacheDir);
+		const prefix = `${this.cacheDir}/`;
+		const paths = listed.files.filter((path) => path.startsWith(prefix) && path.endsWith(".json"));
+
+		for (const path of paths) {
 			try {
-				const file = JSON.parse(await adapter.read(path)) as Partial<CacheFile>;
-				if (file.version !== CACHE_VERSION || !file.entries) continue;
-				const owner = this.normalizeOwner(file.pluginId);
-				this.buckets.set(owner, file.entries);
-				const used = new Map<string, Map<string, number>>();
-				for (const [lang, record] of Object.entries(file.used ?? {})) {
-					used.set(lang, new Map(Object.entries(record)));
+				const raw = JSON.parse(await adapter.read(path)) as Record<string, unknown>;
+				if (
+					raw.version !== CACHE_VERSION ||
+					typeof raw.lang !== "string" ||
+					!raw.entries ||
+					typeof raw.entries !== "object"
+				) {
+					continue;
 				}
-				this.lastUsed.set(owner, used);
+				const file = raw as unknown as CacheFile;
+				const owner = this.normalizeOwner(file.pluginId);
+				const lang = file.lang;
+				this.ensureData(owner)[lang] = cleanBucket(file.entries);
+				const templates = cleanBucket(file.templates);
+				if (Object.keys(templates).length > 0) {
+					let data = this.templates.get(owner);
+					if (!data) {
+						data = {};
+						this.templates.set(owner, data);
+					}
+					data[lang] = templates;
+				}
+				const used = new Map<string, number>();
+				for (const [text, at] of Object.entries(file.used ?? {})) {
+					if (typeof at === "number" && Number.isFinite(at)) used.set(text, at);
+				}
+				if (used.size > 0) {
+					let byLang = this.lastUsed.get(owner);
+					if (!byLang) {
+						byLang = new Map();
+						this.lastUsed.set(owner, byLang);
+					}
+					byLang.set(lang, used);
+				}
 			} catch (error) {
 				console.error(`[settings-page-translator] 读取插件缓存失败：${path}`, error);
 			}
-		}
-	}
-
-	/** 旧版按语言分片：读取后立即改写成按插件分文件。 */
-	private async migrateShards(): Promise<void> {
-		const adapter = this.plugin.app.vault.adapter;
-		await this.readSkipList();
-		const listed = await adapter.list(this.cacheDir);
-		const legacyPaths: string[] = [];
-		for (const path of listed.files) {
-			if (path === this.indexPath || !path.endsWith(".json")) continue;
-			try {
-				const shard = JSON.parse(await adapter.read(path)) as Partial<LegacyShard>;
-				if (shard.version !== 2 || !shard.entries || !shard.lang) continue;
-				for (const [text, translation] of Object.entries(shard.entries)) {
-					const owner = this.normalizeOwner(shard.owners?.[text]);
-					this.set(text, shard.lang, translation, owner);
-					const at = shard.used?.[text];
-					if (at !== undefined) this.ensureUsed(owner, shard.lang).set(text, at);
-				}
-				legacyPaths.push(path);
-			} catch (error) {
-				console.error(`[settings-page-translator] 读取旧语言缓存失败：${path}`, error);
-			}
-		}
-		this.indexDirty = true;
-		// 写入成功后再清理旧分片，避免迁移中途失败导致译文丢失。
-		if (await this.flush()) {
-			for (const path of legacyPaths) await this.removeLegacyFile(path);
-		}
-	}
-
-	/** 首次升级时读取旧单文件并立即改写。 */
-	private async migrateLegacyFile(): Promise<void> {
-		const adapter = this.plugin.app.vault.adapter;
-		const parsed = JSON.parse(await adapter.read(this.legacyFilePath)) as LegacyCacheFile;
-		if (parsed.version === 2 && parsed.entries) {
-			for (const [lang, bucket] of Object.entries(parsed.entries)) {
-				for (const [text, translation] of Object.entries(bucket)) {
-					this.set(text, lang, translation, GLOBAL_OWNER);
-				}
-			}
-		} else {
-			console.info("[settings-page-translator] 旧缓存版本已过期，将重新翻译");
-		}
-		this.skipSet = new Set(parsed.skip ?? []);
-		this.indexDirty = true;
-		if (await this.flush()) await this.removeLegacyFile(this.legacyFilePath);
-	}
-
-	private async removeLegacyFile(path: string): Promise<void> {
-		try {
-			await this.plugin.app.vault.adapter.remove(path);
-		} catch (error) {
-			console.error(`[settings-page-translator] 清理旧缓存失败：${path}`, error);
 		}
 	}
 
@@ -292,7 +235,7 @@ export class TranslationCache {
 		return counts;
 	}
 
-	/** 清理超过有效期未使用的条目；缺失时间戳的旧缓存按当前时间继续保留。 */
+	/** 清理超过有效期未使用的条目；缺失时间戳的条目按当前时间继续保留。 */
 	private pruneExpired(now = Date.now()): void {
 		for (const [owner, data] of this.buckets) {
 			for (const [lang, bucket] of Object.entries(data)) {
@@ -307,13 +250,16 @@ export class TranslationCache {
 					this.decrementValue(owner, lang, translation);
 					delete bucket[text];
 					used.delete(text);
-					this.dirtyOwners.add(owner);
+					this.markDirty(owner, lang);
 				}
 				for (const text of Array.from(used.keys())) {
 					if (!(text in bucket)) used.delete(text);
 				}
-				// 清空后的语言桶不再保留，避免插件文件里堆积空对象。
-				if (Object.keys(bucket).length === 0) delete data[lang];
+				// 清空后的语言桶不再保留，对应缓存文件会在写盘时被移除。
+				if (Object.keys(bucket).length === 0) {
+					delete data[lang];
+					this.markDirty(owner, lang);
+				}
 			}
 		}
 	}
@@ -322,9 +268,48 @@ export class TranslationCache {
 		const key = this.resolveOwner(owner);
 		const value = this.lookup(key, text, lang);
 		if (value !== undefined) return value;
-		// 通用缓存只作为旧数据与无归属页面的兜底，不同插件之间不会互相读取。
-		if (key !== GLOBAL_OWNER) return this.lookup(GLOBAL_OWNER, text, lang);
+		// 通用缓存只作为无归属页面的兜底，不同插件之间不会互相读取。
+		if (key !== GLOBAL_OWNER) {
+			const fallback = this.lookup(GLOBAL_OWNER, text, lang);
+			if (fallback !== undefined) return fallback;
+		}
+		// 日期、时间等动态文本：命中模板后用当前值回填，避免每次变化都重新请求。
+		const dynamic = this.lookupDynamic(key, text, lang);
+		if (dynamic !== undefined) return dynamic;
+		return key !== GLOBAL_OWNER ? this.lookupDynamic(GLOBAL_OWNER, text, lang) : undefined;
+	}
+
+	private lookupDynamic(owner: string, text: string, lang: string): string | undefined {
+		const dynamic = buildDynamicTemplate(text);
+		if (!dynamic) return undefined;
+		const translatedTemplate = this.templates.get(owner)?.[lang]?.[dynamic.template];
+		if (!translatedTemplate) return undefined;
+		return applyDynamicTemplate(translatedTemplate, dynamic.values) ?? undefined;
+	}
+
+	/** 动态文本模板的缓存查询；主流程请求模板后用它回填所有共享该模板的文本。 */
+	getTemplate(template: string, lang: string, owner?: string | null): string | undefined {
+		const key = this.resolveOwner(owner);
+		const own = this.templates.get(key)?.[lang]?.[template];
+		if (own !== undefined) return own;
+		if (key !== GLOBAL_OWNER) return this.templates.get(GLOBAL_OWNER)?.[lang]?.[template];
 		return undefined;
+	}
+
+	/** 写入动态文本模板译文；占位符不完整的译文不缓存。 */
+	setTemplate(template: string, lang: string, translation: string, owner?: string | null): void {
+		if (!template || !translation || !keepsDynamicPlaceholders(template, translation)) return;
+		const key = this.resolveOwner(owner);
+		let data = this.templates.get(key);
+		if (!data) {
+			data = {};
+			this.templates.set(key, data);
+		}
+		if (!data[lang]) data[lang] = {};
+		if (data[lang][template] === translation) return;
+		data[lang][template] = translation;
+		this.markDirty(key, lang);
+		this.scheduleSave();
 	}
 
 	private lookup(owner: string, text: string, lang: string): string | undefined {
@@ -337,13 +322,13 @@ export class TranslationCache {
 			this.decrementValue(owner, lang, bucket[text]);
 			delete bucket[text];
 			used.delete(text);
-			this.dirtyOwners.add(owner);
+			this.markDirty(owner, lang);
 			this.scheduleSave();
 			return undefined;
 		}
 		used.set(text, now);
 		if (at === undefined || now - at > USAGE_PERSIST_MS) {
-			this.dirtyOwners.add(owner);
+			this.markDirty(owner, lang);
 			this.scheduleSave();
 		}
 		return bucket[text];
@@ -365,7 +350,7 @@ export class TranslationCache {
 			dirty = true;
 		}
 		if (!dirty) return;
-		this.dirtyOwners.add(key);
+		this.markDirty(key, lang);
 		this.scheduleSave();
 	}
 
@@ -398,13 +383,38 @@ export class TranslationCache {
 	}
 
 	private deleteFrom(owner: string, lang: string, text: string): boolean {
+		let removed = false;
 		const bucket = this.getBucket(owner, lang);
-		if (!bucket || !(text in bucket)) return false;
-		this.decrementValue(owner, lang, bucket[text]);
-		delete bucket[text];
-		this.getUsed(owner, lang)?.delete(text);
-		this.dirtyOwners.add(owner);
-		return true;
+		if (bucket && text in bucket) {
+			this.decrementValue(owner, lang, bucket[text]);
+			delete bucket[text];
+			this.getUsed(owner, lang)?.delete(text);
+			this.markDirty(owner, lang);
+			removed = true;
+		}
+		if (this.deleteTemplatesFor(owner, lang, text)) removed = true;
+		return removed;
+	}
+
+	/** 删除与某原文对应的动态模板（强制重译或清理时同步失效）。 */
+	private deleteTemplatesFor(owner: string, lang: string, text: string): boolean {
+		const bucket = this.templates.get(owner)?.[lang];
+		if (!bucket) return false;
+		const keys = new Set<string>();
+		if (/[{｛]\s*V\s*\d+\s*[}｝]/i.test(text)) keys.add(text);
+		const dynamic = buildDynamicTemplate(text);
+		if (dynamic) keys.add(dynamic.template);
+		let removed = false;
+		for (const key of keys) {
+			if (!(key in bucket)) continue;
+			delete bucket[key];
+			removed = true;
+		}
+		if (removed) {
+			this.markDirty(owner, lang);
+			this.scheduleSave();
+		}
+		return removed;
 	}
 
 	private incrementValue(owner: string, lang: string, value: string): void {
@@ -432,20 +442,17 @@ export class TranslationCache {
 		return this.skipSet.has(text);
 	}
 
+	/** 忽略名单只在内存中维护，持久化由插件数据 settings.ignoredStrings 负责。 */
 	addSkip(text: string): void {
 		const value = text.trim();
 		if (!value || this.skipSet.has(value)) return;
 		this.skipSet.add(value);
-		this.indexDirty = true;
-		this.scheduleSave();
 	}
 
 	removeSkip(text: string): void {
 		const value = text.trim();
 		if (!this.skipSet.has(value)) return;
 		this.skipSet.delete(value);
-		this.indexDirty = true;
-		this.scheduleSave();
 	}
 
 	listSkips(): string[] {
@@ -458,14 +465,10 @@ export class TranslationCache {
 
 	replaceSkips(texts: string[]): void {
 		this.skipSet = new Set(texts.map((t) => t.trim()).filter(Boolean));
-		this.indexDirty = true;
-		this.scheduleSave();
 	}
 
-	async clearSkips(): Promise<void> {
+	clearSkips(): void {
 		this.skipSet.clear();
-		this.indexDirty = true;
-		await this.flush();
 	}
 
 	private rebuildValues(): void {
@@ -509,6 +512,48 @@ export class TranslationCache {
 			}
 		}
 		return result;
+	}
+
+	/** 缓存中已有的全部目标语言，供缓存管理切换查看。 */
+	availableLanguages(): string[] {
+		const langs = new Set<string>();
+		for (const data of this.buckets.values()) {
+			for (const [lang, bucket] of Object.entries(data)) {
+				if (Object.keys(bucket).length > 0) langs.add(lang);
+			}
+		}
+		for (const data of this.templates.values()) {
+			for (const [lang, bucket] of Object.entries(data)) {
+				if (Object.keys(bucket).length > 0) langs.add(lang);
+			}
+		}
+		return Array.from(langs).sort((a, b) => a.localeCompare(b));
+	}
+
+	/** 某语言下各插件（含通用）的译文条数，用于缓存管理列表。 */
+	ownersFor(lang: string): Array<{ owner: string; count: number }> {
+		const result: Array<{ owner: string; count: number }> = [];
+		for (const [owner, data] of this.buckets) {
+			const count = Object.keys(data[lang] ?? {}).length;
+			if (count > 0) result.push({ owner, count });
+		}
+		return result.sort((a, b) => b.count - a.count || a.owner.localeCompare(b.owner));
+	}
+
+	/** 所有曾有缓存的插件 ID（用于识别已卸载插件的残留缓存）。 */
+	listOwners(): string[] {
+		const owners = new Set<string>();
+		for (const [owner, data] of this.buckets) {
+			for (const bucket of Object.values(data)) {
+				if (Object.keys(bucket).length > 0) owners.add(owner);
+			}
+		}
+		for (const [owner, data] of this.templates) {
+			for (const bucket of Object.values(data)) {
+				if (Object.keys(bucket).length > 0) owners.add(owner);
+			}
+		}
+		return Array.from(owners);
 	}
 
 	listOriginals(): string[] {
@@ -583,97 +628,74 @@ export class TranslationCache {
 	}
 
 	async clear(): Promise<void> {
-		const owners = Array.from(this.buckets.keys());
+		const keys = new Set<string>();
+		for (const [owner, data] of this.buckets) {
+			for (const lang of Object.keys(data)) keys.add(TranslationCache.dirtyKey(owner, lang));
+		}
+		for (const [owner, data] of this.templates) {
+			for (const lang of Object.keys(data)) keys.add(TranslationCache.dirtyKey(owner, lang));
+		}
+		for (const key of keys) this.dirty.add(key);
 		this.buckets.clear();
+		this.templates.clear();
 		this.valueCounts.clear();
 		this.lastUsed.clear();
-		for (const owner of owners) this.dirtyOwners.add(owner);
-		this.dirtyOwners.add(GLOBAL_OWNER);
-		this.indexDirty = true;
 		await this.flush();
 	}
 
-	/** 启动时把所有选译清单读入内存，之后打开选译无需等磁盘读取。 */
-	private async loadReviewSnapshots(): Promise<void> {
-		const adapter = this.plugin.app.vault.adapter;
-		if (!(await adapter.exists(this.reviewDir))) return;
-		try {
-			const listed = await adapter.list(this.reviewDir);
-			for (const path of listed.files) {
-				if (!path.endsWith(".json")) continue;
-				const name = path.slice(path.lastIndexOf("/") + 1, -5);
-				let owner = name;
-				try {
-					owner = decodeURIComponent(name);
-				} catch {
-					// 文件名不是合法编码时按原名处理。
-				}
-				try {
-					const data = this.parseReviewSnapshot(await adapter.read(path));
-					if (data) this.reviewSnapshots.set(this.normalizeOwner(owner), data);
-				} catch (error) {
-					console.error(`[settings-page-translator] 读取选译快照失败：${path}`, error);
-				}
-			}
-		} catch (error) {
-			console.error("[settings-page-translator] 读取选译快照目录失败", error);
+	/** 清理某一种目标语言的全部缓存（含通用缓存与动态模板），返回清理的条数。 */
+	async clearLanguage(lang: string): Promise<number> {
+		let removed = 0;
+		const owners = new Set<string>([...this.buckets.keys(), ...this.templates.keys()]);
+		for (const owner of owners) {
+			const bucket = this.buckets.get(owner)?.[lang];
+			if (bucket) removed += Object.keys(bucket).length;
+			const templates = this.templates.get(owner)?.[lang];
+			if (templates) removed += Object.keys(templates).length;
+			const data = this.buckets.get(owner);
+			if (data && lang in data) delete data[lang];
+			const templateData = this.templates.get(owner);
+			if (templateData && lang in templateData) delete templateData[lang];
+			this.lastUsed.get(owner)?.delete(lang);
+			this.valueCounts.get(owner)?.delete(lang);
+			this.markDirty(owner, lang);
 		}
+		if (owners.size > 0) await this.flush();
+		return removed;
 	}
 
-	private parseReviewSnapshot(raw: string): ReviewSnapshotData | null {
-		try {
-			const parsed = JSON.parse(raw) as Partial<ReviewSnapshotData>;
-			if (!parsed.signature || !Array.isArray(parsed.items) || typeof parsed.savedAt !== "number") {
-				return null;
-			}
-			const items: ReviewSnapshotItem[] = [];
-			for (const item of parsed.items) {
-				if (!item || typeof item.text !== "string" || !item.text) continue;
-				items.push({
-					text: item.text,
-					kind: item.kind === "option" ? "option" : "text",
-				});
-			}
-			return { signature: parsed.signature, savedAt: parsed.savedAt, items };
-		} catch {
-			return null;
-		}
-	}
-
-	/** 同步读取内存中的选译清单；不存在时返回 null。 */
-	getReviewSnapshot(owner: string): ReviewSnapshotData | null {
-		return this.reviewSnapshots.get(this.normalizeOwner(owner)) ?? null;
-	}
-
-	async loadReviewSnapshot(owner: string): Promise<ReviewSnapshotData | null> {
+	/** 清理某个插件的缓存；不传语言时清理该插件的全部语言。返回清理的条数。 */
+	async clearOwner(owner: string, lang?: string): Promise<number> {
 		const key = this.normalizeOwner(owner);
-		const cached = this.reviewSnapshots.get(key);
-		if (cached) return cached;
-		const adapter = this.plugin.app.vault.adapter;
-		const path = this.reviewPath(key);
-		if (!(await adapter.exists(path))) return null;
-		try {
-			const data = this.parseReviewSnapshot(await adapter.read(path));
-			if (data) this.reviewSnapshots.set(key, data);
-			return data;
-		} catch (error) {
-			console.error("[settings-page-translator] 读取选译快照失败", error);
-			return null;
+		let removed = 0;
+		const langs = new Set<string>();
+		const data = this.buckets.get(key);
+		if (data) {
+			for (const [itemLang, bucket] of Object.entries(data)) {
+				if (lang !== undefined && itemLang !== lang) continue;
+				langs.add(itemLang);
+				removed += Object.keys(bucket).length;
+				delete data[itemLang];
+			}
 		}
-	}
-
-	async saveReviewSnapshot(owner: string, data: ReviewSnapshotData): Promise<void> {
-		const key = this.normalizeOwner(owner);
-		// 先更新内存，保证紧接着再次打开选译时能立即命中。
-		this.reviewSnapshots.set(key, data);
-		const adapter = this.plugin.app.vault.adapter;
-		try {
-			if (!(await adapter.exists(this.cacheDir))) await adapter.mkdir(this.cacheDir);
-			if (!(await adapter.exists(this.reviewDir))) await adapter.mkdir(this.reviewDir);
-			await adapter.write(this.reviewPath(key), JSON.stringify(data, null, "\t"));
-		} catch (error) {
-			console.error("[settings-page-translator] 保存选译快照失败", error);
+		const templateData = this.templates.get(key);
+		if (templateData) {
+			for (const [itemLang, bucket] of Object.entries(templateData)) {
+				if (lang !== undefined && itemLang !== lang) continue;
+				langs.add(itemLang);
+				removed += Object.keys(bucket).length;
+				delete templateData[itemLang];
+			}
 		}
+		for (const itemLang of langs) {
+			if (lang === undefined || itemLang === lang) {
+				this.lastUsed.get(key)?.delete(itemLang);
+				this.valueCounts.get(key)?.delete(itemLang);
+				this.markDirty(key, itemLang);
+			}
+		}
+		if (langs.size > 0) await this.flush();
+		return removed;
 	}
 
 	private scheduleSave(): void {
@@ -707,60 +729,70 @@ export class TranslationCache {
 			this.decrementValue(item.owner, item.lang, bucket[item.text]);
 			delete bucket[item.text];
 			this.getUsed(item.owner, item.lang)?.delete(item.text);
-			this.dirtyOwners.add(item.owner);
+			this.markDirty(item.owner, item.lang);
 			total -= 1;
 		}
 	}
 
-	/** 只写变化的插件文件与索引；失败的文件保留脏标记，等待下次保存。 */
-	async flush(): Promise<boolean> {
+	/** 只写变化的分语言文件；失败的文件保留脏标记，等待下次保存。多次调用按顺序串行写盘。 */
+	flush(): Promise<boolean> {
 		if (this.saveTimer !== null) {
 			window.clearTimeout(this.saveTimer);
 			this.saveTimer = null;
 		}
+		const run = this.flushQueue.then(() => this.runFlush());
+		this.flushQueue = run.then(() => undefined, () => undefined);
+		return run;
+	}
+
+	private async runFlush(): Promise<boolean> {
+		// 没有变化时直接返回：扫描结束后都会调用 flush，避免每次都遍历全部条目做淘汰检查。
+		if (this.dirty.size === 0) return true;
 		this.evictIfNeeded();
-		if (this.dirtyOwners.size === 0 && !this.indexDirty) return true;
 		const adapter = this.plugin.app.vault.adapter;
 		let succeeded = true;
 		try {
 			if (!(await adapter.exists(this.cacheDir))) await adapter.mkdir(this.cacheDir);
-			if (!(await adapter.exists(this.pluginsDir))) await adapter.mkdir(this.pluginsDir);
-			if (this.indexDirty) {
-				const payload: CacheIndex = {
-					version: CACHE_VERSION,
-					skip: Array.from(this.skipSet),
-				};
-				await adapter.write(this.indexPath, JSON.stringify(payload, null, "\t"));
-				this.indexDirty = false;
-			}
-			for (const owner of Array.from(this.dirtyOwners)) {
-				const entries = this.buckets.get(owner) ?? {};
-				const usedRecord: Record<string, Record<string, number>> = {};
-				for (const [lang, map] of this.lastUsed.get(owner) ?? []) {
-					const record: Record<string, number> = {};
-					const bucket = entries[lang] ?? {};
-					for (const [text, at] of map) {
-						if (text in bucket) record[text] = at;
-					}
-					if (Object.keys(record).length > 0) usedRecord[lang] = record;
-				}
-				const payload: CacheFile = {
-					version: CACHE_VERSION,
-					pluginId: owner,
-					entries,
-					used: usedRecord,
-				};
+			for (const key of Array.from(this.dirty)) {
+				// 先认领本次写入：写盘期间的新改动会重新标脏，留到下一轮 flush，不会被末尾清理吞掉。
+				this.dirty.delete(key);
+				const separator = key.indexOf("\u0000");
+				const owner = key.slice(0, separator);
+				const lang = key.slice(separator + 1);
+				const entries = this.getBucket(owner, lang) ?? {};
+				const templates = this.templates.get(owner)?.[lang] ?? {};
+				const path = this.filePathFor(owner, lang);
+				const hasEntries = Object.keys(entries).length > 0;
+				const hasTemplates = Object.keys(templates).length > 0;
 				try {
-					await adapter.write(this.pluginPath(owner), JSON.stringify(payload, null, "\t"));
-					this.dirtyOwners.delete(owner);
+					if (!hasEntries && !hasTemplates) {
+						// 空缓存不保留空文件，清理后目录保持干净。
+						if (await adapter.exists(path)) await adapter.remove(path);
+						continue;
+					}
+					const usedRecord: Record<string, number> = {};
+					for (const [text, at] of this.getUsed(owner, lang) ?? []) {
+						if (text in entries) usedRecord[text] = at;
+					}
+					const payload: CacheFile = {
+						version: CACHE_VERSION,
+						pluginId: owner,
+						lang,
+						entries,
+						used: usedRecord,
+						...(hasTemplates ? { templates } : {}),
+					};
+					// 保留缩进排版，方便直接打开缓存文件阅读和手工修改。
+					await adapter.write(path, JSON.stringify(payload, null, "\t"));
 				} catch (error) {
+					this.dirty.add(key);
 					succeeded = false;
-					console.error(`[settings-page-translator] 写入插件缓存失败：${owner}`, error);
+					console.error(`[settings-page-translator] 写入插件缓存失败：${owner} / ${lang}`, error);
 				}
 			}
 		} catch (error) {
 			succeeded = false;
-			console.error("[settings-page-translator] 写入缓存索引失败", error);
+			console.error("[settings-page-translator] 写入缓存失败", error);
 		}
 		return succeeded;
 	}

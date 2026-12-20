@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+	isHotkeyText,
 	isProtectedTerm,
 	keepsPlaceholders,
 	looksTranslated,
@@ -26,6 +27,13 @@ describe("protectTerms", () => {
 		expect(item.text).not.toContain("API");
 		expect(item.restore(item.text)).toBe("支持 API 与 .canvas");
 	});
+
+	it("动态文本的 {V0} 等占位符也会被保护并能原样还原", () => {
+		const source = "Currently: {V0} {V1} - {V2} {V3}, {V4}";
+		const item = protectTerms(source);
+		expect(item.text).not.toContain("{V0}");
+		expect(item.restore(item.text)).toBe(source);
+	});
 });
 
 describe("isProtectedTerm", () => {
@@ -36,6 +44,19 @@ describe("isProtectedTerm", () => {
 
 	it("普通句子不视为受保护术语", () => {
 		expect(isProtectedTerm("Enable sync")).toBe(false);
+	});
+
+	it("精简掉的旧默认规则覆盖的术语仍受内置保护", () => {
+		// 模型名（原默认规则含 Perplexity/Copilot/Sora）
+		expect(isProtectedTerm("Perplexity")).toBe(true);
+		expect(isProtectedTerm("Copilot")).toBe(true);
+		expect(isProtectedTerm("Sora")).toBe(true);
+		// 缩写（原默认规则含 LLM/RAG/MCP）
+		expect(isProtectedTerm("LLM")).toBe(true);
+		expect(isProtectedTerm("RAG")).toBe(true);
+		expect(isProtectedTerm("MCP")).toBe(true);
+		// 扩展名 htm（原默认规则 html?）
+		expect(isProtectedTerm("index.htm")).toBe(true);
 	});
 });
 
@@ -55,6 +76,42 @@ describe("keepsPlaceholders", () => {
 
 	it("兼容全角花括号与多余空格", () => {
 		expect(keepsPlaceholders("使用 {T0}", "使用 ｛ T0 ｝")).toBe(true);
+	});
+});
+
+describe("isHotkeyText", () => {
+	it("识别常见快捷键组合与功能键", () => {
+		for (const text of [
+			"Alt + Enter",
+			"Ctrl + ,",
+			"Ctrl + ;",
+			"Ctrl + /",
+			"Ctrl + Shift + K",
+			"Ctrl+Shift+P",
+			"Cmd + Option + I",
+			"⌘ + P",
+			"⌘K",
+			"F2",
+			"Shift + F10",
+			"Strg + ,",
+		]) {
+			expect(isHotkeyText(text), text).toBe(true);
+		}
+	});
+
+	it("不误伤普通文案与含加号的说明", () => {
+		for (const text of [
+			"Save changes",
+			"Enable sync",
+			"Alt + Enter to open",
+			"A + B",
+			"C++",
+			"Ctrl",
+			"Command palette",
+			"Settings",
+		]) {
+			expect(isHotkeyText(text), text).toBe(false);
+		}
 	});
 });
 
@@ -93,6 +150,8 @@ describe("looksTranslated", () => {
 				"简体中文"
 			)
 		).toBe(false);
+		// 短句只有 “Currently + 时间 + 下午” 时也不能仅因两个汉字就判为已翻译。
+		expect(looksTranslated("Currently: 5:04 下午", "简体中文")).toBe(false);
 	});
 
 	it("英语目标下不含中日韩字符的文本视为已翻译", () => {
@@ -265,4 +324,5 @@ describe("translateTexts 通道降级策略", () => {
 		expect(request.headers.Authorization).toContain("DeepL-Auth-Key abc:fx");
 		expect(JSON.parse(request.body)).toMatchObject({ target_lang: "ZH" });
 	});
+
 });

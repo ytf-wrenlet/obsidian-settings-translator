@@ -2,25 +2,51 @@ import { Menu, Notice, Platform, Plugin, debounce } from "obsidian";
 import { TranslationCache } from "./cache";
 import { UsageGuideModal } from "./fabMenu";
 import { TranslationReviewModal } from "./reviewModal";
+import { ControlPicker } from "./controlPicker";
 import {
-	ADDITIONAL_EXCLUDE_PATTERNS,
+	ControlMatcher,
+	formatControlRule,
+	normalizeControlKey,
+	normalizeControlRules,
+	type ControlDetailItem,
+	type ControlRule,
+	type ControlTarget,
+} from "./controls";
+import {
 	DEFAULT_SETTINGS,
-	DEFAULT_USER_CONTENT_SELECTORS,
+	FAB_PRESETS,
+	FAB_SHAPES,
+	ApiEntry,
 	PluginProfile,
 	PluginSettings,
 	SettingsTranslatorSettingTab,
+	fabContrastColor,
 	normalizeSettings,
 } from "./settings";
+import {
+	applyDynamicTemplate,
+	buildDynamicTemplate,
+	keepsDynamicPlaceholders,
+} from "./dynamicText";
 import {
 	ApiConfig,
 	TranslationAborted,
 	TranslationContext,
 	FREE_PROVIDER_IDS,
+	isAiUsable,
+	isHotkeyText,
 	isProtectedTerm,
 	looksTranslated,
 	translateTexts,
 } from "./translator";
 import { buildSegmentRequest, splitSegmentTranslation } from "./segments";
+import {
+	DEEPL_API_KEY_SECRET,
+	LIBRE_API_KEY_SECRET,
+	SecretStore,
+	apiKeySecretId,
+	secretSlug,
+} from "./secrets";
 
 const SKIP_TAGS = new Set([
 	"SCRIPT",
@@ -41,8 +67,14 @@ const SKIP_TAGS = new Set([
 const FAILURE_RECORD_TTL_MS = 60 * 60 * 1000;
 /** 失败记录最大条数，超出后淘汰最早记录。 */
 const FAILURE_RECORD_LIMIT = 500;
-/** 选译清单快照的有效期：过期后重新提取一次，避免长期显示过时内容。 */
-const REVIEW_SNAPSHOT_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+/** 「重译此控件」的结果，供选择器工具条提示。 */
+export interface RetranslateResult {
+	ok: boolean;
+	translated: number;
+	total: number;
+	message: string;
+}
 
 /** 下拉选项 / 自绘列表项的显示文本目标（<option>、<optgroup label>、role="option"）。 */
 interface OptionTarget {
@@ -55,6 +87,15 @@ interface TextSlot {
 	node: Text;
 	/** 采集时的原文（已 trim），写回前用于校验节点未被外部改写。 */
 	original: string;
+}
+
+/** 命令面板单条建议：保留插件名前缀，只改写标题文本。 */
+interface PaletteTarget {
+	title: HTMLElement;
+	/** 插件名前缀（已去掉末尾冒号）；无前缀时为空字符串。 */
+	prefix: string;
+	/** 采集时的标题原文（不含前缀）。 */
+	originalTitle: string;
 }
 
 /** 同一块内的多个文本节点；单段时只含一个节点。 */
@@ -91,8 +132,6 @@ export interface PluginTranslationStats {
 	cached: number;
 	/** 该插件专属忽略条数。 */
 	skipped: number;
-	/** 该插件额外排除正则条数。 */
-	excludeRules: number;
 	/** 当前页面正是该插件时提供的实时统计，否则为 null。 */
 	live: {
 		total: number;
@@ -118,9 +157,14 @@ export default class SettingsPageTranslator extends Plugin {
 	private modalObserver: MutationObserver | null = null;
 	private modalEl: HTMLElement | null = null;
 	private reviewModal: TranslationReviewModal | null = null;
+	private controlPicker: ControlPicker | null = null;
+	/** 控件选择模式打开时，扫描重绘后回调以重新定位高亮框。 */
+	refreshControlPicker: (() => void) | null = null;
 	private fabEl: HTMLElement | null = null;
 	/** 拖动悬浮球结束后短暂屏蔽按钮 click，避免误触发翻译。 */
 	private fabSuppressClickUntil = 0;
+	/** 最近一次轻点执行动作的时间戳，用于移动端 click 兜底去重（不依赖具体动作）。 */
+	private lastFabTapAt = 0;
 	private fabStatus: FabStatus = { state: "idle", done: 0, total: 0 };
 	private fabStatusTimer: number | null = null;
 	/** 文本节点 -> 处理时的内容；内容被外部改写后需要重新收集。 */
@@ -168,15 +212,24 @@ export default class SettingsPageTranslator extends Plugin {
 	private activeLang = "";
 	/** 忽略/编辑名单等操作后短暂抑制网络扫描，避免观察者补发整页翻译导致移动端卡死。 */
 	private suppressNetworkScanUntil = 0;
-	private excludeCache: { key: string; regexps: RegExp[] } | null = null;
+	/**
+	 * 页面归属解析缓存。collectTextJobs 会对每个文本节点查询插件归属，
+	 * 归属在同一页面内是稳定的，缓存后把 O(N) 次 DOM 查询降为每页一次。
+	 * 用 WeakMap 按根节点隔离，随节点回收自动释放；缓存值带上 lastTabId，
+	 * 设置页签切换导致归属变化时自动失效。
+	 */
+	private contextIdCache = new WeakMap<HTMLElement, { lastTabId: string | undefined; id: string | null }>();
+	/** 用户内容保护选择器的合并缓存（按设置内容指纹失效）。 */
 	private userContentCache: { key: string; selector: string } | null = null;
+	/** 命令名索引缓存，用于把命令面板与快速切换器等其它输入型浮层区分开。 */
+	private commandLabelCache: { key: string; labels: Set<string> } | null = null;
 
 	async onload(): Promise<void> {
 		await this.loadSettings();
 
 		this.cache = new TranslationCache(this);
 		await this.cache.load();
-		this.restoreIgnoredStrings();
+		this.cache.replaceSkips(this.settings.ignoredStrings ?? []);
 		this.refreshPluginMetadata();
 		// 退出应用前落盘，避免最后 1 秒内的译文丢失导致下次重新请求。
 		this.registerDomEvent(window, "beforeunload", () => void this.cache.flush());
@@ -196,30 +249,15 @@ export default class SettingsPageTranslator extends Plugin {
 		});
 
 		this.addCommand({
-			id: "retranslate-settings-page",
-			name: "重新翻译当前页面（忽略缓存）",
-			callback: () => void this.scan(true, true, true),
-		});
-
-		this.addCommand({
-			id: "clear-translation-cache",
-			name: "清空翻译缓存",
-			callback: async () => {
-				await this.cache.clear();
-				new Notice("翻译缓存已清空");
-			},
-		});
-
-		this.addCommand({
 			id: "review-settings-strings",
-			name: "打开选译：翻译并编辑当前内容",
+			name: "打开选译",
 			callback: () => this.openReview(),
 		});
 
 		this.addCommand({
-			id: "show-settings-fab",
-			name: "开启悬浮球",
-			callback: () => void this.setFabEnabled(true),
+			id: "select-control-translation",
+			name: "选择控件是否翻译",
+			callback: () => this.toggleControlPicker(),
 		});
 
 		// 轻点悬浮球：在文档捕获阶段处理，确保这次点击不会继续传播并把刚打开的选译弹窗立即关闭。
@@ -234,7 +272,7 @@ export default class SettingsPageTranslator extends Plugin {
 				ev.stopImmediatePropagation();
 				ev.preventDefault();
 				if (Date.now() < this.fabSuppressClickUntil) return;
-				this.openReview();
+				this.performFabTap();
 			},
 			true
 		);
@@ -294,6 +332,8 @@ export default class SettingsPageTranslator extends Plugin {
 	}
 
 	onunload(): void {
+		this.controlPicker?.stop();
+		this.controlPicker = null;
 		this.bodyObserver?.disconnect();
 		this.modalObserver?.disconnect();
 		this.reviewModal?.close();
@@ -308,19 +348,7 @@ export default class SettingsPageTranslator extends Plugin {
 	}
 
 	async loadSettings(): Promise<void> {
-		this.settings = normalizeSettings(
-			Object.assign({}, DEFAULT_SETTINGS, await this.loadData())
-		);
-		// 升级时把新增的内置排除规则补入一次；之后用户删掉的规则不会被再次加回。
-		const rulesVersion = this.settings.excludeRulesVersion ?? 0;
-		if (rulesVersion < 2) {
-			const existing = new Set(this.settings.excludePatterns);
-			for (const pattern of ADDITIONAL_EXCLUDE_PATTERNS) {
-				if (!existing.has(pattern)) this.settings.excludePatterns.push(pattern);
-			}
-			this.settings.excludeRulesVersion = 2;
-			await this.saveData(this.settings);
-		}
+		this.settings = normalizeSettings(await this.loadData());
 	}
 
 	async saveSettings(): Promise<void> {
@@ -328,26 +356,64 @@ export default class SettingsPageTranslator extends Plugin {
 		this.scheduleScan();
 	}
 
+	/** 读取钥匙串中的密钥；不存在或不支持时返回空字符串。 */
+	getSecret(id: string): string {
+		return new SecretStore(this.app).get(id);
+	}
+
+	setSecret(id: string, value: string): void {
+		new SecretStore(this.app).set(id, value);
+	}
+
+	/** 接口在钥匙串中的 ID：按名称或模型生成，重名时后者追加接口 ID 避免覆盖。 */
+	resolveApiSecretId(api: Pick<ApiEntry, "id" | "name" | "model">): string {
+		const base = apiKeySecretId(api);
+		const same = this.settings?.apis?.filter((item) => apiKeySecretId(item) === base) ?? [];
+		if (same.length <= 1 || same[0]?.id === api.id) return base;
+		return `${base}-${secretSlug(api.id) || "copy"}`;
+	}
+
+	getApiSecretId(api: Pick<ApiEntry, "id" | "name" | "model">): string {
+		return this.resolveApiSecretId(api);
+	}
+
+	getApiKey(api: Pick<ApiEntry, "id" | "name" | "model">): string {
+		const store = new SecretStore(this.app);
+		return store.get(this.resolveApiSecretId(api));
+	}
+
+	setApiKey(api: Pick<ApiEntry, "id" | "name" | "model">, value: string): void {
+		new SecretStore(this.app).set(this.resolveApiSecretId(api), value);
+	}
+
+	/** 接口列表改动前记录每个接口当前使用的钥匙串 ID，供 reconcileApiSecretIds 对照。 */
+	captureApiSecretIds(): Map<string, string> {
+		const ids = new Map<string, string>();
+		for (const api of this.settings.apis) ids.set(api.id, this.resolveApiSecretId(api));
+		return ids;
+	}
+
 	/**
-	 * 把保存在插件数据里的忽略名单恢复进缓存。
-	 * 缓存文件可能被清理或因版本升级重建，忽略名单放在这里才能跨版本保留。
+	 * 接口改名、删除或导入后重新对齐钥匙串 ID：Key 跟着接口迁移到新 ID，
+	 * 不再使用的旧 ID 清空；同名接口增删导致另一个接口的 ID 变化时也不会丢 Key。
 	 */
-	private restoreIgnoredStrings(): void {
-		// 旧版曾把插件专属忽略合并进全局名单，这里拆回各自的作用域。
-		const profileSkips = new Set<string>();
-		for (const profile of Object.values(this.settings.pluginProfiles)) {
-			for (const text of profile.skip ?? []) profileSkips.add(text);
+	reconcileApiSecretIds(previous: Map<string, string>): void {
+		const store = new SecretStore(this.app);
+		const snapshots = new Map<string, string>();
+		for (const oldId of previous.values()) {
+			if (!snapshots.has(oldId)) snapshots.set(oldId, store.get(oldId));
 		}
-		// data.json 是唯一持久化来源；缓存里的全局名单只用于旧版本迁移。
-		const globalSkips = new Set(
-			[...(this.settings.ignoredStrings ?? []), ...this.cache.listSkips()]
-				.filter((text) => !profileSkips.has(text))
-		);
-		this.cache.replaceSkips(Array.from(globalSkips));
-		const next = Array.from(globalSkips).sort((a, b) => a.localeCompare(b));
-		if (next.join("\n") !== (this.settings.ignoredStrings ?? []).join("\n")) {
-			this.settings.ignoredStrings = next;
-			void this.saveData(this.settings);
+		const targets = new Map<string, ApiEntry>();
+		for (const api of this.settings.apis) targets.set(this.resolveApiSecretId(api), api);
+		// 先清掉不再作为任何接口目标 ID 的旧密钥。
+		for (const oldId of snapshots.keys()) {
+			if (!targets.has(oldId)) store.set(oldId, "");
+		}
+		for (const [nextId, api] of targets) {
+			const oldId = previous.get(api.id);
+			if (oldId === undefined || oldId === nextId) continue;
+			// 包括空值：若该 ID 原本属于被删除/改名的接口，也要覆盖掉残留 Key。
+			store.set(nextId, snapshots.get(oldId) ?? "");
 		}
 	}
 
@@ -359,7 +425,6 @@ export default class SettingsPageTranslator extends Plugin {
 				apiKey: "",
 				model: "",
 				extraPrompt: "",
-				glossary: this.settings.glossary,
 				provider: "mymemory",
 			};
 		}
@@ -369,10 +434,9 @@ export default class SettingsPageTranslator extends Plugin {
 				apiKey: "",
 				model: "",
 				extraPrompt: "",
-				glossary: this.settings.glossary,
 				provider: "libretranslate",
 				libreEndpoint: this.settings.libreEndpoint,
-				libreApiKey: this.settings.libreApiKey,
+				libreApiKey: this.getSecret(LIBRE_API_KEY_SECRET),
 			};
 		}
 		if (activeId === FREE_PROVIDER_IDS.deepl) {
@@ -381,30 +445,43 @@ export default class SettingsPageTranslator extends Plugin {
 				apiKey: "",
 				model: "",
 				extraPrompt: "",
-				glossary: this.settings.glossary,
 				provider: "deepl",
-				deeplApiKey: this.settings.deeplApiKey,
+				deeplApiKey: this.getSecret(DEEPL_API_KEY_SECRET),
 			};
 		}
-		const active = this.settings.apis.find((a) => a.id === activeId);
+		// 全部关闭（activeApiId 为 null）时自动选择第一个可用的自定义接口；
+		// 没有可用接口则返回空配置，由后续链路回退 MyMemory 免费通道。
+		const active =
+			this.settings.apis.find((a) => a.id === activeId) ??
+			(activeId === null ? this.findAutoApi() : undefined);
 		if (!active) {
 			return {
 				baseUrl: "",
 				apiKey: "",
 				model: "",
 				extraPrompt: "",
-				glossary: this.settings.glossary,
 			};
 		}
 		return {
 			baseUrl: active.baseUrl.trim().replace(/\/+$/, ""),
-			apiKey: active.apiKey.trim(),
+			apiKey: this.getApiKey(active),
 			model: active.model.trim(),
 			extraPrompt: active.extraPrompt.trim(),
-			glossary: this.settings.glossary,
-			allowKeyless: this.settings.allowKeylessApi,
 			provider: "ai",
 		};
+	}
+
+	/** 未手动启用接口时，按顺序找第一个可用的自定义接口（已填 Key 或本地模型地址）。 */
+	private findAutoApi(): ApiEntry | undefined {
+		return this.settings.apis.find((api) =>
+			isAiUsable({
+				baseUrl: api.baseUrl.trim().replace(/\/+$/, ""),
+				apiKey: this.getApiKey(api),
+				model: api.model.trim(),
+				extraPrompt: api.extraPrompt.trim(),
+				provider: "ai",
+			})
+		);
 	}
 
 	getActiveServiceLabel(): string {
@@ -412,8 +489,10 @@ export default class SettingsPageTranslator extends Plugin {
 		if (this.settings.activeApiId === FREE_PROVIDER_IDS.libretranslate) return "LibreTranslate 开源接口";
 		if (this.settings.activeApiId === FREE_PROVIDER_IDS.deepl) return "DeepL Free";
 		const active = this.settings.apis.find((a) => a.id === this.settings.activeApiId);
-		if (active) return `${active.name} · ${active.model}`;
-		return "自动选择（AI → MyMemory）";
+		if (active) return `${active.name} · ${active.model || "未填模型"}`;
+		const auto = this.settings.activeApiId === null ? this.findAutoApi() : undefined;
+		if (auto) return `${auto.name} · ${auto.model}（自动）`;
+		return "自动选择（MyMemory）";
 	}
 
 	listConfigurablePlugins(): Array<{ id: string; name: string; version?: string }> {
@@ -432,7 +511,7 @@ export default class SettingsPageTranslator extends Plugin {
 			enabled: profile?.enabled,
 			autoTranslate: profile?.autoTranslate,
 			skip: [...(profile?.skip ?? [])],
-			excludePatterns: [...(profile?.excludePatterns ?? [])],
+			disabledControls: [...(profile?.disabledControls ?? [])],
 		};
 	}
 
@@ -447,7 +526,6 @@ export default class SettingsPageTranslator extends Plugin {
 			lang,
 			cached: this.cache.countByOwner(lang, pluginId),
 			skipped: profile?.skip?.length ?? 0,
-			excludeRules: profile?.excludePatterns?.length ?? 0,
 			live: this.countPageStrings(pluginId, lang),
 		};
 	}
@@ -460,14 +538,15 @@ export default class SettingsPageTranslator extends Plugin {
 		const root = this.modalEl;
 		if (!root || !root.isConnected) return null;
 		if (this.getContextPluginId(root) !== pluginId) return null;
+		const controlMatcher = this.createControlMatcher(pluginId);
 		let total = 0;
 		let translated = 0;
 		let pending = 0;
 		let skipped = 0;
 		const count = (text: string, handled: boolean) => {
 			total += 1;
-			if (this.isSkippedHere(text)) skipped += 1;
-			else if (handled || this.cache.isTranslation(lang, text)) translated += 1;
+			if (this.isSkippedHere(text, pluginId)) skipped += 1;
+			else if (handled || this.cache.isTranslation(lang, text, pluginId)) translated += 1;
 			else pending += 1;
 		};
 
@@ -481,11 +560,12 @@ export default class SettingsPageTranslator extends Plugin {
 			const parent = node.parentElement;
 			if (!parent) continue;
 			if (SKIP_TAGS.has(parent.tagName.toUpperCase())) continue;
-			if (parent.closest("[contenteditable='true']")) continue;
-			if (this.isUserContent(parent)) continue;
+			if (parent.closest("[contenteditable]:not([contenteditable='false'])")) continue;
 			if (parent.closest("[data-st-skip]")) continue;
+			if (this.isUserContent(parent)) continue;
+			if (parent.closest(".setting-hotkey") || isHotkeyText(value)) continue;
+			if (controlMatcher?.matches(parent) || controlMatcher?.matchesText(value)) continue;
 			if (this.isMetadataElement(parent)) continue;
-			if (this.isExcluded(value)) continue;
 			count(value, this.isHandledNode(node));
 		}
 
@@ -493,12 +573,19 @@ export default class SettingsPageTranslator extends Plugin {
 			root.querySelectorAll<HTMLElement>("option, optgroup[label], [role='option']")
 		)) {
 			if (el.closest("[data-st-skip]")) continue;
+			if (this.isUserContent(el)) continue;
 			if (this.isMetadataElement(el)) continue;
 			const tag = el.tagName.toUpperCase();
 			const value = (
 				tag === "OPTGROUP" ? (el as HTMLOptGroupElement).label : el.textContent ?? ""
 			).trim();
-			if (!value || this.isExcluded(value)) continue;
+			if (!value) continue;
+			if (
+				controlMatcher?.matches(el) ||
+				controlMatcher?.matchesText(el.getAttribute("data-st-orig-option") ?? value)
+			) {
+				continue;
+			}
 			count(value, el.hasAttribute("data-st-option"));
 		}
 
@@ -507,27 +594,25 @@ export default class SettingsPageTranslator extends Plugin {
 
 	async savePluginProfile(id: string, profile: PluginProfile, rescan = true): Promise<void> {
 		const skip = Array.from(new Set(profile.skip.map((x) => x.trim()).filter(Boolean))).sort();
-		const excludePatterns = Array.from(
-			new Set((profile.excludePatterns ?? []).map((x) => x.trim()).filter(Boolean))
-		);
+		const disabledControls = normalizeControlRules(profile.disabledControls);
 		const clean: PluginProfile = {
 			enabled: typeof profile.enabled === "boolean" ? profile.enabled : undefined,
 			autoTranslate: typeof profile.autoTranslate === "boolean" ? profile.autoTranslate : undefined,
 			skip,
-			excludePatterns,
+			disabledControls,
 		};
 		const isEmpty =
 			clean.enabled === undefined &&
 			clean.autoTranslate === undefined &&
 			skip.length === 0 &&
-			excludePatterns.length === 0;
+			disabledControls.length === 0;
 		if (isEmpty) delete this.settings.pluginProfiles[id];
 		else this.settings.pluginProfiles[id] = clean;
 		if (rescan) await this.saveSettings();
 		else await this.saveData(this.settings);
 	}
 
-	/** 批量启停全部插件，保留各自的排除规则与忽略名单。 */
+	/** 批量启停全部插件，保留各自的忽略名单与不翻译控件。 */
 	async setAllPluginsEnabled(enabled: boolean): Promise<void> {
 		for (const plugin of this.listConfigurablePlugins()) {
 			const profile = this.getPluginProfile(plugin.id);
@@ -544,7 +629,7 @@ export default class SettingsPageTranslator extends Plugin {
 		await this.saveSettings();
 	}
 
-	/** 从普通插件弹窗识别归属；只有唯一可靠匹配时才应用插件独立规则。 */
+	/** 从普通插件弹窗识别归属；只有唯一可靠匹配时才应用插件级规则。 */
 	private inferModalPluginId(
 		root: HTMLElement,
 		manifests: Record<string, { name?: string }>
@@ -592,17 +677,80 @@ export default class SettingsPageTranslator extends Plugin {
 		return id;
 	}
 
-	private getContextPluginId(root: HTMLElement | null = this.modalEl): string | null {
+	getContextPluginId(root: HTMLElement | null = this.modalEl): string | null {
 		const appAny = this.app as unknown as {
 			setting?: { lastTabId?: string };
 			plugins?: { manifests?: Record<string, { name?: string }> };
 		};
-		if (root?.matches('.style-settings-container, .workspace-leaf-content[data-type="style-settings"]')) {
+		if (!root) return null;
+		const contextRoot = this.normalizeContextRoot(root);
+		// 普通弹窗、底部菜单没有稳定页签标识，不缓存，避免背后设置页切换后沿用旧归属。
+		if (!SettingsPageTranslator.isSettingsRoot(contextRoot)) {
+			return this.resolveContextPluginId(contextRoot, appAny);
+		}
+		// 设置页归属由当前页签决定，在同一页面内稳定；按根节点缓存避免逐节点重复解析。
+		const lastTabId = appAny.setting?.lastTabId;
+		if (!this.contextIdCache) this.contextIdCache = new WeakMap();
+		const cached = this.contextIdCache.get(contextRoot);
+		if (cached && cached.lastTabId === lastTabId) return cached.id;
+		const id = this.resolveContextPluginId(contextRoot, appAny);
+		this.contextIdCache.set(contextRoot, { lastTabId, id });
+		return id;
+	}
+
+	/** 把子树节点归到所在弹窗/菜单/设置根，保证增量回填也能读到同一插件归属。 */
+	private normalizeContextRoot(root: HTMLElement): HTMLElement {
+		if (
+			root.matches(SettingsPageTranslator.ROOT_SELECTOR) ||
+			root.matches(SettingsPageTranslator.MOBILE_POPUP_SELECTOR) ||
+			root.matches(".prompt")
+		) {
+			return root;
+		}
+		const prompt = root.closest<HTMLElement>(".prompt");
+		if (prompt) return prompt;
+		const container = root.closest<HTMLElement>(
+			".modal-container, .menu-container, .menu, .style-settings-container, " +
+			'.workspace-leaf-content[data-type="style-settings"]'
+		);
+		return container ?? root;
+	}
+
+	/** 当前浮层背后的设置页/插件弹窗：移动端底部菜单、插件二级弹窗继承它的插件归属。 */
+	private findUnderlyingRoot(root: HTMLElement): HTMLElement | null {
+		const parentContainer = root.closest<HTMLElement>(".modal-container");
+		if (parentContainer && parentContainer !== root) return parentContainer;
+		const candidates = Array.from(document.querySelectorAll<HTMLElement>(".modal-container"))
+			.filter((el) => el !== root && !el.contains(root) && !root.contains(el))
+			.filter((el) => el.isConnected && el.getClientRects().length > 0)
+			.filter((el) => el.querySelector(".modal") !== null)
+			.filter((el) => !el.querySelector(".modal[data-st-skip]") && !el.closest("[data-st-skip]"))
+			.filter((el) => !SettingsPageTranslator.isCommandPalette(el));
+		return candidates[candidates.length - 1] ?? null;
+	}
+
+	/** 真正解析页面归属；普通弹窗/菜单无法直接识别时继承背后设置页的插件归属。 */
+	private resolveContextPluginId(
+		root: HTMLElement,
+		appAny: {
+			setting?: { lastTabId?: string };
+			plugins?: { manifests?: Record<string, { name?: string }> };
+		},
+		visited: Set<HTMLElement> = new Set()
+	): string | null {
+		if (visited.has(root)) return null;
+		visited.add(root);
+		// 命令面板属于 Obsidian 自带界面，使用全局规则与 _global 缓存，不继承背后的插件归属。
+		if (root.matches(".prompt")) return null;
+		if (root.matches('.style-settings-container, .workspace-leaf-content[data-type="style-settings"]')) {
 			return "style-settings";
 		}
-		// 普通插件对话框不能沿用上一个设置页签，改为从 DOM 标识或标题保守识别。
-		if (root && !SettingsPageTranslator.isSettingsRoot(root)) {
-			return this.inferModalPluginId(root, appAny.plugins?.manifests ?? {});
+		// 普通插件对话框不能沿用上一个设置页签，改为从 DOM 标识或标题识别；识别不到再继承背后弹窗。
+		if (!SettingsPageTranslator.isSettingsRoot(root)) {
+			const own = this.inferModalPluginId(root, appAny.plugins?.manifests ?? {});
+			if (own) return own;
+			const base = this.findUnderlyingRoot(root);
+			return base ? this.resolveContextPluginId(base, appAny, visited) : null;
 		}
 		const activeId = appAny.setting?.lastTabId;
 		if (activeId && appAny.plugins?.manifests && activeId in appAny.plugins.manifests) {
@@ -621,6 +769,7 @@ export default class SettingsPageTranslator extends Plugin {
 
 	/** 只允许第三方插件设置页、插件弹窗和 Style Settings 进入翻译流程。 */
 	private isThirdPartyRoot(root: HTMLElement): boolean {
+		if (root.matches(".prompt")) return this.isCommandPaletteRoot(root);
 		if (root.matches('.style-settings-container, .workspace-leaf-content[data-type="style-settings"]')) return true;
 		if (root.matches(SettingsPageTranslator.MOBILE_POPUP_SELECTOR)) return true;
 		if (this.isCommunityPluginsRoot(root)) return true;
@@ -635,8 +784,9 @@ export default class SettingsPageTranslator extends Plugin {
 			: "settings";
 	}
 
-	/** 给模型的页面上下文提示，用于统一插件名等术语。 */
+	/** 给模型的页面上下文提示，用于让模型识别当前插件并保持插件名原文。 */
 	private currentContextHint(): string | undefined {
+		if (this.modalEl?.matches(".prompt")) return "Obsidian 命令面板（翻译命令名称，保持插件名原文）";
 		const id = this.getContextPluginId();
 		if (!id) return undefined;
 		const manifests = (this.app as unknown as {
@@ -669,19 +819,335 @@ export default class SettingsPageTranslator extends Plugin {
 		return !!(id && this.settings.pluginProfiles[id]?.skip.includes(text));
 	}
 
-	openReview(): void {
+	/** 当前可用于控件选择的设置页/弹窗根元素。 */
+	getPickerRoot(): HTMLElement | null {
+		const root = this.modalEl;
+		return root && root.isConnected ? root : null;
+	}
+
+	/** 当前页面是否可进行控件选择（存在已打开的设置页/弹窗）。 */
+	hasPickerRoot(): boolean {
+		return this.getPickerRoot() !== null;
+	}
+
+	/** 选择器只处理当前设置页/弹窗内部，避免误选到插件自己的悬浮球等界面。 */
+	isPickerTargetAllowed(el: Element | null): boolean {
+		const root = this.modalEl;
+		if (!root || !root.isConnected) return false;
+		if (!el) return true;
+		return root.contains(el);
+	}
+
+	/** 把当前页面已译文字反查为原文，供控件识别与规则匹配使用。 */
+	createControlTextResolver(lang: string, owner?: string | null): (text: string) => string {
+		const reverse = new Map<string, string>();
+		for (const [original, translated] of this.cache.entriesFor(lang, owner)) {
+			if (!translated) continue;
+			const key = normalizeControlKey(translated);
+			if (key && !reverse.has(key)) reverse.set(key, original);
+		}
+		return (text: string) => reverse.get(normalizeControlKey(text)) ?? text;
+	}
+
+	createControlResolver(): (text: string) => string {
+		return this.createControlTextResolver(this.getTargetLang(), this.getContextPluginId());
+	}
+
+	/** 当前页面/插件生效的「不翻译控件」规则 = 全局规则 + 当前插件专属规则。 */
+	getDisabledControlRules(owner?: string | null): string[] {
+		const id = owner === undefined ? this.getContextPluginId() : owner;
+		const list = [...(this.settings.disabledControls ?? [])];
+		if (id) list.push(...(this.settings.pluginProfiles[id]?.disabledControls ?? []));
+		return normalizeControlRules(list);
+	}
+
+	isControlRuleDisabled(rule: ControlRule, owner?: string | null): boolean {
+		return this.getDisabledControlRules(owner).includes(formatControlRule(rule));
+	}
+
+	/** 没有控件规则时返回 null，让普通扫描走无额外判断的快路径。 */
+	private createControlMatcher(owner?: string | null): ControlMatcher | null {
+		const rules = this.getDisabledControlRules(owner);
+		if (rules.length === 0) return null;
+		const lang = this.getTargetLang();
+		const resolver = this.createControlTextResolver(lang, owner);
+		return new ControlMatcher(new Set(rules), resolver);
+	}
+
+	/** 开始/退出「选择控件是否翻译」模式。 */
+	toggleControlPicker(): void {
+		if (this.controlPicker?.isActive()) {
+			this.controlPicker.stop();
+			return;
+		}
+		if (!this.modalEl || !this.modalEl.isConnected) this.syncModal();
+		if (!this.modalEl || !this.modalEl.isConnected) {
+			new Notice("请先打开设置页、插件弹窗或 Style Settings 面板。");
+			return;
+		}
+		this.controlPicker ??= new ControlPicker(this);
+		this.controlPicker.start();
+	}
+
+	/**
+	 * 切换某控件是否翻译：禁用时立即恢复控件内原文并保存规则；
+	 * 恢复时移除规则并重新扫描，让缓存译文回填。
+	 */
+	async toggleControlRule(rule: ControlRule, element: HTMLElement): Promise<boolean> {
+		const owner = this.getContextPluginId();
+		const key = formatControlRule(rule);
+		const current = this.getDisabledControlRules(owner);
+		const willDisable = !current.includes(key);
+		const globals = new Set(normalizeControlRules(this.settings.disabledControls));
+
+		if (willDisable) {
+			if (owner) {
+				// 插件页面只写该插件的专属规则；非插件页面写入全局规则。
+				const profile = this.getPluginProfile(owner);
+				profile.disabledControls = normalizeControlRules([...(profile.disabledControls ?? []), key]);
+				await this.savePluginProfile(owner, profile, false);
+			} else {
+				globals.add(key);
+				this.settings.disabledControls = normalizeControlRules(Array.from(globals));
+				await this.saveData(this.settings);
+			}
+			this.revertControlElement(element);
+		} else {
+			// 规则可能来自全局或当前插件，恢复时两处都移除，避免残留规则继续挡住。
+			globals.delete(key);
+			this.settings.disabledControls = normalizeControlRules(Array.from(globals));
+			if (owner) {
+				const profile = this.getPluginProfile(owner);
+				profile.disabledControls = (profile.disabledControls ?? []).filter((item) => item !== key);
+				await this.savePluginProfile(owner, profile, false);
+			} else {
+				await this.saveData(this.settings);
+			}
+		}
+		if (this.modalEl?.isConnected) this.scheduleScan();
+		return willDisable;
+	}
+
+	/**
+	 * 收集控件内所有可单独控制的文字：去重后返回当前显示文本与原文。
+	 * 附带下拉选项、分组标签以及自绘选项。
+	 */
+	private collectElementTextPairs(
+		element: HTMLElement,
+		lang: string,
+		owner?: string | null
+	): Array<{ display: string; original: string }> {
+		const resolver = this.createControlTextResolver(lang, owner);
+		const pairs: Array<{ display: string; original: string }> = [];
+		const seen = new Set<string>();
+		const add = (display: string, original?: string | null) => {
+			const value = display.replace(/\s+/g, " ").trim();
+			if (!value) return;
+			const orig = (original ?? resolver(value)).replace(/\s+/g, " ").trim();
+			if (!orig || !/\p{L}/u.test(orig)) return;
+			const key = normalizeControlKey(orig);
+			if (!key || seen.has(key)) return;
+			seen.add(key);
+			pairs.push({ display: value, original: orig });
+		};
+
+		const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+		let current: Node | null = walker.nextNode();
+		while (current) {
+			const node = current as Text;
+			current = walker.nextNode();
+			const value = (node.nodeValue ?? "").trim();
+			if (!value) continue;
+			const parent = node.parentElement;
+			if (!parent) continue;
+			if (SKIP_TAGS.has(parent.tagName.toUpperCase())) continue;
+			if (parent.closest("[contenteditable]:not([contenteditable='false'])")) continue;
+			if (parent.closest("[data-st-skip]")) continue;
+			if (this.isUserContent(parent)) continue;
+			if (parent.closest(".setting-hotkey") || isHotkeyText(value)) continue;
+			const stored = this.originalByNode.get(node);
+			add(value, stored ?? resolver(value));
+		}
+
+		const options = new Set<HTMLElement>();
+		if (element.matches("option, optgroup, [role='option']")) options.add(element);
+		for (const el of Array.from(
+			element.querySelectorAll<HTMLElement>("option, optgroup, [role='option']")
+		)) {
+			options.add(el);
+		}
+		for (const el of options) {
+			if (el.closest("[data-st-skip]") || this.isUserContent(el)) continue;
+			const tag = el.tagName.toUpperCase();
+			const raw = tag === "OPTGROUP"
+				? (el as HTMLOptGroupElement).label
+				: el.textContent ?? "";
+			const value = raw.trim();
+			if (!value) continue;
+			const stored = el.getAttribute("data-st-orig-option");
+			add(value, stored?.trim() || resolver(value));
+		}
+		return pairs;
+	}
+
+	/** 当前选中的控件内可单独控制的可翻译文字列表。 */
+	collectControlDetails(target: ControlTarget): ControlDetailItem[] {
+		const element = target.element;
+		if (!element || !element.isConnected) return [];
+		const owner = this.getContextPluginId();
+		const lang = this.getTargetLang();
+		const matcher = this.createControlMatcher(owner);
+		const controlDisabled = matcher ? matcher.matches(element) : false;
+		return this.collectElementTextPairs(element, lang, owner).map(({ original }) => {
+			const textDisabled = matcher?.matchesText(original) ?? false;
+			return {
+				text: original,
+				translation: this.cache.get(original, lang, owner),
+				disabled: controlDisabled || textDisabled,
+				textDisabled,
+			};
+		});
+	}
+
+	/** 规则来源：当前插件专属规则优先于全局规则。 */
+	getControlRuleSource(
+		rule: ControlRule,
+		owner?: string | null
+	): "plugin" | "global" | null {
+		const key = formatControlRule(rule);
+		const id = owner === undefined ? this.getContextPluginId() : owner;
+		if (id && normalizeControlRules(this.settings.pluginProfiles[id]?.disabledControls).includes(key)) {
+			return "plugin";
+		}
+		if (normalizeControlRules(this.settings.disabledControls).includes(key)) return "global";
+		return null;
+	}
+
+	/**
+	 * 单独把控件内某一条文字设为不翻译 / 恢复翻译：
+	 * 使用 text 规则（如 text:enable sync），与整控件规则互不干扰。
+	 */
+	async setControlTextRule(text: string, disabled: boolean): Promise<void> {
+		const original = text.trim();
+		if (!original) return;
+		const rule = formatControlRule({ kind: "text", key: normalizeControlKey(original) });
+		const owner = this.getContextPluginId();
+		const globals = new Set(normalizeControlRules(this.settings.disabledControls));
+		if (disabled) {
+			if (owner) {
+				const profile = this.getPluginProfile(owner);
+				profile.disabledControls = normalizeControlRules([
+					...(profile.disabledControls ?? []),
+					rule,
+				]);
+				await this.savePluginProfile(owner, profile, false);
+			} else {
+				globals.add(rule);
+				this.settings.disabledControls = normalizeControlRules(Array.from(globals));
+				await this.saveData(this.settings);
+			}
+		} else {
+			globals.delete(rule);
+			this.settings.disabledControls = normalizeControlRules(Array.from(globals));
+			if (owner) {
+				const profile = this.getPluginProfile(owner);
+				profile.disabledControls = (profile.disabledControls ?? []).filter(
+					(item) => item !== rule
+				);
+				await this.savePluginProfile(owner, profile, false);
+			} else {
+				await this.saveData(this.settings);
+			}
+		}
+		const root = this.modalEl;
+		if (root?.isConnected) {
+			if (disabled) {
+				this.revertDisabledControls(root);
+				this.suppressNetworkScanUntil = Date.now() + 1500;
+				void this.scan(false, false);
+			} else {
+				this.scheduleScan();
+			}
+		}
+		this.refreshControlPicker?.();
+	}
+
+	/** 直接编辑某条文字的译文并立即回填当前页面。 */
+	async applyControlTranslation(original: string, value: string): Promise<boolean> {
+		const text = original.trim();
+		const next = value.trim();
+		if (!text || !next) return false;
+		const lang = this.getTargetLang();
+		const owner = this.getContextPluginId();
+		this.cache.set(text, lang, next, owner);
+		const saved = await this.cache.flush();
+		this.applyEditedTranslation(text, lang, owner);
+		this.refreshControlPicker?.();
+		return saved;
+	}
+
+	/**
+	 * 重译某个控件：只清除该控件内文字的缓存，恢复原文后按手动翻译重新请求；
+	 * 页面上其他已缓存内容不会重复请求。
+	 */
+	async retranslateControl(element: HTMLElement): Promise<RetranslateResult> {
+		const failed = (message: string, total = 0): RetranslateResult => ({
+			ok: false,
+			translated: 0,
+			total,
+			message,
+		});
+		if (!element.isConnected) return failed("控件已不在页面上。");
+		if (this.running) {
+			new Notice("正在翻译，请稍候或先停止当前翻译。");
+			return failed("正在翻译，请稍候或先停止当前翻译。");
+		}
+		const lang = this.getTargetLang();
+		const owner = this.getContextPluginId();
+		const originals = Array.from(
+			new Set(this.collectElementTextPairs(element, lang, owner).map((pair) => pair.original))
+		);
+		if (originals.length === 0) {
+			new Notice("该控件内没有可翻译的文字。");
+			return failed("该控件内没有可翻译的文字。");
+		}
+		await this.cache.removeMany(originals, lang, owner);
+		this.revertControlElement(element);
+		this.suppressNetworkScanUntil = 0;
+		await this.scan(true);
+		this.refreshControlPicker?.();
+		const translated = originals.filter((text) => this.cache.get(text, lang, owner) !== undefined).length;
+		const total = originals.length;
+		if (translated === 0) return failed("重译失败，请检查翻译接口或稍后重试。", total);
+		if (translated < total) {
+			return { ok: true, translated, total, message: `已重译 ${translated}/${total} 条` };
+		}
+		return { ok: true, translated, total, message: `已重译 ${translated} 条` };
+	}
+
+	openReview(scope?: HTMLElement | null): void {
+		this.controlPicker?.stop();
 		// 选译弹窗始终只保留一个实例，重复点击不会叠加新窗口。
 		if (this.reviewModal) return;
-		// 设置页可能刚打开而观察器尚未同步，这里先补齐目标根，选译才能立即命中快照。
-		if (!this.modalEl || !this.modalEl.isConnected) this.syncModal();
+		// 设置页可能刚打开而观察器尚未同步，这里先补齐目标根，选译才能立即采集当前页面。
+		// 从命令面板执行「打开选译」时忽略命令面板本身，避免把命令列表当成选译对象。
+		if (!this.modalEl || !this.modalEl.isConnected || this.modalEl.matches(".prompt")) {
+			this.syncModal(true);
+		}
 		const live = this.modalEl;
 		if (!live) {
 			new Notice("请先打开设置页、插件弹窗或 Style Settings 面板。");
 			return;
 		}
-		const modal = new TranslationReviewModal(this.app, this, this.getContextPluginId(live), () => {
-			this.reviewModal = null;
-		});
+		const modal = new TranslationReviewModal(
+			this.app,
+			this,
+			this.getContextPluginId(live),
+			() => {
+				this.reviewModal = null;
+			},
+			scope && live.contains(scope) ? scope : null
+		);
 		this.reviewModal = modal;
 		// 打开前先让原输入框失焦，避免关闭弹窗时 Obsidian 把焦点还给它并重新唤起键盘。
 		const active = document.activeElement as HTMLElement | null;
@@ -696,8 +1162,74 @@ export default class SettingsPageTranslator extends Plugin {
 		void this.scan(true);
 	}
 
+	/** 忽略缓存重译当前页面：先恢复原文，再重新请求接口。 */
+	retranslateCurrentPage(): void {
+		void this.scan(true, true, true);
+	}
+
+	/**
+	 * 轻点悬浮球时按设置分发动作；长按菜单与其它入口不受影响。
+	 * 用字符串字面量判断以避免在此重复引入类型，行为与设置项一一对应。
+	 */
+	performFabTap(): void {
+		this.lastFabTapAt = Date.now();
+		const action = this.settings.fabTapAction;
+		if (action === "translate") {
+			this.translateCurrentPage();
+		} else if (action === "retranslate") {
+			this.retranslateCurrentPage();
+		} else if (action === "toggle-plugin") {
+			void this.toggleCurrentPluginTranslation();
+		} else {
+			this.openReview();
+		}
+	}
+
+	/** 当前页面所属插件的显示名；无明确归属时返回 null。 */
+	getCurrentPluginLabel(): string | null {
+		const id = this.getContextPluginId();
+		if (!id) return null;
+		if (id === "style-settings") return "Style Settings";
+		const appAny = this.app as unknown as {
+			plugins?: { manifests?: Record<string, { name?: string }> };
+		};
+		return appAny.plugins?.manifests?.[id]?.name || id;
+	}
+
+	/**
+	 * 悬浮球快捷开关：启停当前插件的翻译，与「插件级规则」里的开关完全同步。
+	 * 关闭时把当前页面已写入的译文恢复为原文，避免 enabled=false 后译文残留。
+	 */
+	async toggleCurrentPluginTranslation(): Promise<void> {
+		const id = this.getContextPluginId();
+		const label = this.getCurrentPluginLabel();
+		if (!id || !label) {
+			new Notice("当前页面不是可单独设置的第三方插件页面。");
+			return;
+		}
+		const enabled = !this.isEnabledHere();
+		const profile = this.getPluginProfile(id);
+		profile.enabled = enabled;
+		profile.autoTranslate = enabled;
+		await this.savePluginProfile(id, profile);
+		const root = this.modalEl;
+		if (!enabled) {
+			this.restoreDisabledRoots();
+			if (root?.isConnected) {
+				this.restoreTranslatedText(root);
+				this.restoreTranslatedOptions(root);
+			}
+		}
+		new Notice(
+			enabled
+				? `已开启「${label}」的翻译`
+				: `已关闭「${label}」的翻译，已同步到插件级规则`
+		);
+	}
+
 	/** 长按悬浮球打开功能菜单；移动端由 Obsidian 渲染为底部 .menu 面板。 */
 	openFabActions(position?: { x: number; y: number }): void {
+		this.controlPicker?.stop();
 		const menu = new Menu();
 		menu.addItem((item) =>
 			item.setTitle("打开选译").setIcon("pencil").onClick(() => this.openReview())
@@ -705,6 +1237,42 @@ export default class SettingsPageTranslator extends Plugin {
 		menu.addItem((item) =>
 			item.setTitle("翻译当前页面").setIcon("languages").onClick(() => this.translateCurrentPage())
 		);
+		menu.addItem((item) =>
+			item
+				.setTitle("重译当前页面（忽略缓存）")
+				.setIcon("refresh-cw")
+				.onClick(() => this.retranslateCurrentPage())
+		);
+		menu.addItem((item) =>
+			item
+				.setTitle("选择控件是否翻译")
+				.setIcon("mouse-pointer-click")
+				.onClick(() => this.toggleControlPicker())
+		);
+		const currentId = this.getContextPluginId();
+		const currentLabel = this.getCurrentPluginLabel();
+		if (currentId && currentLabel) {
+			const enabled = this.isEnabledHere();
+			menu.addItem((item) =>
+				item
+					.setTitle(`${enabled ? "关闭" : "开启"}「${currentLabel}」的翻译`)
+					.setIcon(enabled ? "eye-off" : "eye")
+					.setChecked(enabled)
+					.onClick(() => void this.toggleCurrentPluginTranslation())
+			);
+			// 译文概况：已缓存/已译/待译/忽略，点击可打开选译逐条查看。
+			const stats = this.getPluginTranslationStats(currentId);
+			const live = stats.live;
+			const summary = live
+				? `已译 ${live.translated} · 待译 ${live.pending} · 忽略 ${live.skipped}`
+				: `已缓存 ${stats.cached} 条`;
+			menu.addItem((item) =>
+				item
+					.setTitle(`译文概况：${summary}（点击打开选译）`)
+					.setIcon("info")
+					.onClick(() => this.openReview())
+			);
+		}
 		if (this.running) {
 			menu.addItem((item) =>
 				item.setTitle("停止翻译").setIcon("square").onClick(() => this.cancelScan())
@@ -726,6 +1294,20 @@ export default class SettingsPageTranslator extends Plugin {
 		);
 		const pos = position ?? { x: window.innerWidth - 16, y: window.innerHeight - 16 };
 		menu.showAtPosition(pos);
+		// 标记本插件自己的菜单：不参与翻译，也不能作为翻译根（否则移动端会抢走设置页上下文）。
+		// 部分版本在 showAtPosition 之后才挂载 DOM，这里同步标记一次并延后补一次。
+		const markFabMenu = () => {
+			const menuDom = (menu as unknown as { dom?: HTMLElement }).dom;
+			const menuEl = menuDom?.isConnected
+				? menuDom
+				: Array.from(document.querySelectorAll<HTMLElement>(".menu")).pop() ?? null;
+			if (!menuEl) return;
+			menuEl.classList.add("st-fab-menu");
+			menuEl.setAttribute("data-st-skip", "");
+			menuEl.closest(".menu-container")?.classList.add("st-fab-menu");
+		};
+		markFabMenu();
+		window.setTimeout(markFabMenu, 0);
 	}
 
 	openUsageGuide(): void {
@@ -734,6 +1316,7 @@ export default class SettingsPageTranslator extends Plugin {
 
 	/** 打开本插件的设置页。 */
 	openPluginSettings(): void {
+		this.controlPicker?.stop();
 		const setting = (this.app as unknown as {
 			setting?: { open: () => void; openTabById?: (id: string) => void };
 		}).setting;
@@ -765,13 +1348,15 @@ export default class SettingsPageTranslator extends Plugin {
 		'button, label, .setting-item, .setting-item-name, .setting-item-description, ' +
 		'.setting-item-control, .checkbox-container, .dropdown, .menu-item, .modal-title, ' +
 		'.clickable-icon, [role="option"], [role="menuitem"], [role="button"], [role="tab"], ' +
-		'.st-settings-section-title';
+		'.st-settings-section-title, .suggestion-item, .suggestion-title, .suggestion-note, ' +
+		'.suggestion-prefix, .prompt-instruction';
 
 	/** 块级文本单元：同一块内被行内标签切开的句子会合并成一句翻译。 */
 	private static readonly BLOCK_SELECTOR =
 		'p, li, h1, h2, h3, h4, h5, h6, dd, dt, td, th, label, button, ' +
 		'.setting-item-name, .setting-item-description, .setting-item-control, ' +
 		'.menu-item, .modal-title, .st-settings-section-title, ' +
+		'.suggestion-title, .suggestion-note, .suggestion-prefix, .prompt-instruction, ' +
 		'.community-plugin-desc, .community-item-desc, .community-plugin-description, ' +
 		'.community-item-description';
 
@@ -780,16 +1365,203 @@ export default class SettingsPageTranslator extends Plugin {
 		'.community-plugin-desc, .community-item-desc, .community-plugin-description, ' +
 		'.community-item-description, .setting-item-description, [class*="desc"]';
 
-	/** 命令面板不属于设置页，仅用于排除，避免被当作普通弹窗翻译。 */
+	/** 输入型浮层（命令面板 / 快速切换器等）结构标记，仅用于排除悬浮球与普通弹窗继承。 */
 	private static isCommandPalette(el: HTMLElement | null): boolean {
 		if (!el) return false;
 		return el.matches(".prompt") || !!el.querySelector(".prompt-input");
 	}
 
-	/** 当前是否有可见的命令面板 / 输入型浮层。 */
-	private static hasCommandPalette(): boolean {
-		return Array.from(document.querySelectorAll<HTMLElement>(".prompt"))
-			.some((el) => el.isConnected && el.getClientRects().length > 0);
+	/** 归一化命令标题，便于与 Obsidian 内部命令清单比对。 */
+	private static normalizeCommandLabel(value: string): string {
+		return value.replace(/\s+/g, " ").trim().toLowerCase();
+	}
+
+	/**
+	 * 已知命令标题集合：命令名、插件名: 命令名。
+	 * Obsidian 的命令面板与快速切换器同为 .prompt 结构，界面语言又可变，
+	 * 用命令清单比对可以不依赖占位符文案识别命令面板。
+	 */
+	private getCommandLabels(): Set<string> {
+		const appAny = this.app as unknown as {
+			commands?: {
+				commands?: Record<string, { id?: string; name?: string }>;
+				listCommands?: () => Array<{ id?: string; name?: string }>;
+			};
+			plugins?: { manifests?: Record<string, { name?: string }> };
+		};
+		const manifests = appAny.plugins?.manifests ?? {};
+		let list: Array<{ id?: string; name?: string }> = [];
+		const map = appAny.commands?.commands as unknown;
+		if (map instanceof Map) {
+			for (const [id, command] of map.entries()) {
+				if (!command || typeof command !== "object") continue;
+				const entry = command as { id?: string; name?: string };
+				list.push({ id: entry.id ?? String(id), name: entry.name });
+			}
+		} else if (map && typeof map === "object") {
+			for (const [id, command] of Object.entries(map)) {
+				if (!command || typeof command !== "object") continue;
+				list.push({ id: (command as { id?: string }).id ?? id, name: (command as { name?: string }).name });
+			}
+		}
+		if (list.length === 0 && typeof appAny.commands?.listCommands === "function") {
+			try {
+				const values = appAny.commands.listCommands();
+				if (Array.isArray(values)) list = values;
+			} catch {
+				// 内部接口不可用时仅按占位符识别命令面板。
+			}
+		}
+		const key = `${list.length}:${Object.keys(manifests).length}`;
+		if (this.commandLabelCache?.key === key) return this.commandLabelCache.labels;
+		const labels = new Set<string>();
+		const add = (value?: string) => {
+			const label = SettingsPageTranslator.normalizeCommandLabel(value ?? "");
+			if (label) labels.add(label);
+		};
+		for (const command of list) {
+			add(command.name);
+			const id = command.id ?? "";
+			const colon = id.indexOf(":");
+			const pluginId = colon > 0 ? id.slice(0, colon) : "";
+			const pluginName = pluginId ? manifests[pluginId]?.name : undefined;
+			if (pluginName && command.name) {
+				add(`${pluginName}: ${command.name}`);
+				add(`${pluginName} - ${command.name}`);
+			}
+		}
+		this.commandLabelCache = { key, labels };
+		return labels;
+	}
+
+	/** 判断 .prompt 浮层是否为命令面板（而不是快速切换器等其它输入型浮层）。 */
+	private isCommandPalettePrompt(el: HTMLElement | null): boolean {
+		const prompt = el?.matches(".prompt") ? el : el?.closest<HTMLElement>(".prompt") ?? null;
+		if (!prompt) return false;
+		if (prompt.dataset.stCommandPalette === "1") return true;
+		if (prompt.matches(".mod-command-palette, .command-palette")) {
+			prompt.dataset.stCommandPalette = "1";
+			return true;
+		}
+		const placeholder =
+			prompt.querySelector<HTMLInputElement>(".prompt-input")?.getAttribute("placeholder") ?? "";
+		if (/\bcommands?\b|命令|指令|コマンド|명령/i.test(placeholder)) {
+			prompt.dataset.stCommandPalette = "1";
+			return true;
+		}
+		// 只有命令面板会给建议项加插件名前缀（快速切换器等文件列表没有）。
+		if (prompt.querySelector(".suggestion-prefix")) {
+			prompt.dataset.stCommandPalette = "1";
+			return true;
+		}
+		const labels = this.getCommandLabels();
+		if (labels.size === 0) return false;
+		// 插件名前缀可能是兄弟节点，也可能嵌在标题内部；统一拼成「插件名: 命令名」再比对。
+		const candidates: string[] = [];
+		for (const title of Array.from(prompt.querySelectorAll<HTMLElement>(".suggestion-title"))) {
+			const titleText = SettingsPageTranslator.normalizeCommandLabel(title.textContent ?? "");
+			if (!titleText) continue;
+			candidates.push(titleText);
+			const item = title.closest<HTMLElement>(".suggestion-item");
+			const prefixText = SettingsPageTranslator.normalizeCommandLabel(
+				(item?.querySelector(".suggestion-prefix") ?? title.querySelector(".suggestion-prefix"))
+					?.textContent ?? ""
+			).replace(/[:：]\s*$/, "");
+			if (prefixText && !titleText.startsWith(`${prefixText}:`)) {
+				candidates.push(SettingsPageTranslator.normalizeCommandLabel(`${prefixText}: ${titleText}`));
+			}
+		}
+		for (const text of candidates) {
+			if (labels.has(text)) {
+				prompt.dataset.stCommandPalette = "1";
+				return true;
+			}
+			const sep = text.lastIndexOf(": ");
+			if (sep > 0 && labels.has(text.slice(sep + 2).trim())) {
+				prompt.dataset.stCommandPalette = "1";
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/** 当前根节点是否为命令面板（移动端与桌面端共用 .prompt 结构）。 */
+	private isCommandPaletteRoot(root: HTMLElement): boolean {
+		return root.matches(".prompt") && this.isCommandPalettePrompt(root);
+	}
+
+	/** 子树根是否位于命令面板内部；增量回填新增的 .suggestion-item 时也走命令面板规则。 */
+	private isInsideCommandPalette(root: HTMLElement): boolean {
+		const prompt = root.matches(".prompt") ? root : root.closest<HTMLElement>(".prompt");
+		return !!prompt && this.isCommandPalettePrompt(prompt);
+	}
+
+	/** 命令面板标题里不属于插件名前缀的文本节点（前缀节点保持原样）。 */
+	private paletteTitleNodes(title: HTMLElement): Text[] {
+		const nodes: Text[] = [];
+		const walker = document.createTreeWalker(title, NodeFilter.SHOW_TEXT);
+		let current: Node | null = walker.nextNode();
+		while (current) {
+			const node = current as Text;
+			current = walker.nextNode();
+			if (node.parentElement?.closest(".suggestion-prefix")) continue;
+			nodes.push(node);
+		}
+		return nodes;
+	}
+
+	/** 读取命令标题当前显示文本（不含前缀节点）。 */
+	private readPaletteTitle(title: HTMLElement): string {
+		return this.paletteTitleNodes(title)
+			.map((node) => node.nodeValue ?? "")
+			.join("")
+			.replace(/\s+/g, " ")
+			.trim();
+	}
+
+	/**
+	 * 把命令面板译文写入标题：去掉模型返回的插件名前缀（界面已单独显示前缀），
+	 * 保留 `.suggestion-prefix` 节点和高亮结构，并记录每个文本节点的原文便于关闭时恢复。
+	 */
+	private applyPaletteTargets(targets: PaletteTarget[], translated: string): boolean {
+		let changed = false;
+		for (const target of targets) {
+			if (this.applyPaletteTarget(target, translated)) changed = true;
+		}
+		return changed;
+	}
+
+	private applyPaletteTarget(target: PaletteTarget, translated: string): boolean {
+		const title = target.title;
+		if (!title.isConnected) return false;
+		if (this.readPaletteTitle(title) !== target.originalTitle) return false;
+		let next = translated.trim();
+		if (target.prefix) {
+			const match = next.match(/^([^:：\n]{1,80})\s*[:：]\s*/);
+			if (match && match[1].trim().toLowerCase() === target.prefix.trim().toLowerCase()) {
+				next = next.slice(match[0].length).trim();
+			}
+		}
+		if (!next) next = translated.trim();
+		const nodes = this.paletteTitleNodes(title);
+		if (nodes.length === 0) {
+			if (title.textContent === next) return false;
+			title.textContent = next;
+			return true;
+		}
+		let changed = false;
+		nodes.forEach((node, index) => {
+			if (!this.originalByNode.has(node)) this.originalByNode.set(node, node.nodeValue ?? "");
+			const value = node.nodeValue ?? "";
+			const leading = index === 0 ? value.match(/^\s*/)?.[0] ?? "" : "";
+			const trailing = index === nodes.length - 1 ? value.match(/\s*$/)?.[0] ?? "" : "";
+			const nextValue = index === 0 ? `${leading}${next}${trailing}` : "";
+			if (value !== nextValue) {
+				node.nodeValue = nextValue;
+				changed = true;
+			}
+		});
+		return changed;
 	}
 
 	private static isSettingsRoot(el: HTMLElement): boolean {
@@ -807,22 +1579,41 @@ export default class SettingsPageTranslator extends Plugin {
 		).some((el) => el.isConnected && el.getClientRects().length > 0);
 	}
 
-	/** 优先翻译最上层可见对话框；本插件自身弹窗通过 data-st-skip 整体排除。 */
-	private resolveRoot(): HTMLElement | null {
-		// 命令面板等输入型浮层打开时，不把背后的设置页当作翻译目标，也不显示悬浮球。
-		if (SettingsPageTranslator.hasCommandPalette()) return null;
-		// 移动端底部菜单通常叠在设置页之上，优先作为翻译目标。
+	/**
+	 * 优先翻译最上层可见对话框；本插件自身弹窗通过 data-st-skip 整体排除。
+	 * 移动端底部菜单/浮层（.menu）叠在最上层时作为翻译目标，
+	 * 这样 QuickAdd 等插件的操作菜单可以用悬浮球翻译；
+	 * 但本插件自己的悬浮球菜单带 data-st-skip / st-fab-menu 标记，必须排除，
+	 * 否则会抢走背后设置页的插件归属。
+	 */
+	private resolveRoot(skipPrompts = false): HTMLElement | null {
+		if (!skipPrompts) {
+			const prompts = Array.from(document.querySelectorAll<HTMLElement>(".prompt"))
+				.filter((el) => el.isConnected && el.getClientRects().length > 0)
+				.filter((el) => !el.closest("[data-st-skip]") && !el.matches(".st-fab-menu"));
+			const topPrompt = prompts[prompts.length - 1];
+			if (topPrompt) {
+				// 命令面板作为翻译目标；快速切换器等其它输入型浮层仍排除，避免误翻文件名等用户内容。
+				return this.isCommandPalettePrompt(topPrompt) ? topPrompt : null;
+			}
+		}
 		if (Platform.isMobile) {
-			const popups = Array.from(
+			const menus = Array.from(
 				document.querySelectorAll<HTMLElement>(SettingsPageTranslator.MOBILE_POPUP_SELECTOR)
 			)
 				.filter((el) => el.isConnected && el.getClientRects().length > 0)
-				.filter((el) => !el.closest("[data-st-skip]"));
-			const topPopup = popups[popups.length - 1];
-			if (topPopup) return topPopup;
+				.filter(
+					(el) =>
+						!el.closest("[data-st-skip]") &&
+						!el.matches(".st-fab-menu") &&
+						!el.querySelector(".st-fab-menu")
+				);
+			const topMenu = menus[menus.length - 1];
+			if (topMenu) return topMenu;
 		}
 		const modals = Array.from(document.querySelectorAll<HTMLElement>(".modal-container"))
 			.filter((el) => el.isConnected && el.getClientRects().length > 0)
+			.filter((el) => el.querySelector(".modal") !== null)
 			.filter((el) => !el.querySelector(".modal[data-st-skip]"))
 			.filter((el) => !SettingsPageTranslator.isCommandPalette(el));
 		const topModal = modals[modals.length - 1];
@@ -842,6 +1633,11 @@ export default class SettingsPageTranslator extends Plugin {
 				const nodes = [...Array.from(record.addedNodes), ...Array.from(record.removedNodes)];
 				// 命令面板的开关也要触发同步，用于隐藏 / 恢复悬浮球。
 				if (nodes.some((node) => this.containsRoot(node) || this.containsPalette(node))) needSync = true;
+				// 命令面板刚打开时可能还没有结果条目：结果渲染后再识别一次，及时挂上观察器。
+				if (!needSync && record.target instanceof HTMLElement) {
+					const prompt = record.target.closest<HTMLElement>(".prompt");
+					if (prompt && prompt !== this.modalEl && this.isCommandPalettePrompt(prompt)) needSync = true;
+				}
 				if (
 					nodes.some((node) => this.containsNotice(node)) ||
 					(record.target instanceof HTMLElement && record.target.closest(".notice"))
@@ -875,11 +1671,13 @@ export default class SettingsPageTranslator extends Plugin {
 		return node.matches(".notice, .notice-container") || node.querySelector(".notice") !== null;
 	}
 
-	private syncModal(): void {
+	private syncModal(ignorePrompts = false): void {
 		this.refreshPluginMetadata();
-		const modal = this.resolveRoot();
+		const modal = this.resolveRoot(ignorePrompts);
 		if (modal === this.modalEl) return;
 
+		// 设置页/弹窗切换或关闭后退出控件选择模式，避免高亮残留。
+		this.controlPicker?.stop();
 		this.modalObserver?.disconnect();
 		this.modalObserver = null;
 		this.modalEl = modal;
@@ -891,6 +1689,12 @@ export default class SettingsPageTranslator extends Plugin {
 
 		this.modalObserver = new MutationObserver((records) => {
 			this.updateFab();
+			// 日期时间等节点被外部改写时先用模板缓存立即回填，避免闪回英文等待重扫。
+			for (const record of records) {
+				if (record.type === "characterData" && record.target.nodeType === Node.TEXT_NODE) {
+					this.reapplyDynamicMutation(record.target as Text);
+				}
+			}
 			// 新增节点先记录子树，稍后只对这些子树回填缓存，避免整页重扫。
 			let added = false;
 			for (const record of records) {
@@ -942,8 +1746,7 @@ export default class SettingsPageTranslator extends Plugin {
 		const applyCached = this.isEnabledHere();
 		for (const root of roots) {
 			if (!root.isConnected) continue;
-			this.revertUserContent(root);
-			const { textJobs, optionJobs } = this.collectTextJobs(root, lang, "auto");
+			const { textJobs, optionJobs, paletteJobs } = this.collectTextJobs(root, lang, "auto");
 			textJobs.forEach((groups, original) => {
 				const cached = this.cache.get(original, lang);
 				if (cached && applyCached) this.applyTextJobs(groups, cached);
@@ -951,6 +1754,14 @@ export default class SettingsPageTranslator extends Plugin {
 			optionJobs.forEach((targets, original) => {
 				const cached = this.cache.get(original, lang);
 				if (cached && applyCached) this.applyOptions(targets, cached);
+			});
+			paletteJobs.forEach((targets, original) => {
+				if (!applyCached) return;
+				const titleKey = targets[0]?.originalTitle;
+				const cached =
+					this.cache.get(original, lang) ??
+					(titleKey && titleKey !== original ? this.cache.get(titleKey, lang) : undefined);
+				if (cached) this.applyPaletteTargets(targets, cached);
 			});
 		}
 	}
@@ -1005,6 +1816,7 @@ export default class SettingsPageTranslator extends Plugin {
 			fab.style.top = "";
 			fab.style.right = "";
 			fab.style.bottom = "";
+			this.updateFabOrientation();
 			return;
 		}
 		const vw = window.innerWidth;
@@ -1021,6 +1833,7 @@ export default class SettingsPageTranslator extends Plugin {
 		fab.style.top = `${top}px`;
 		fab.style.right = "auto";
 		fab.style.bottom = "auto";
+		this.updateFabOrientation();
 	}
 
 	/**
@@ -1052,7 +1865,6 @@ export default class SettingsPageTranslator extends Plugin {
 			toggle.type = "button";
 			toggle.className = "st-fab-toggle";
 			toggle.setAttribute("aria-label", "打开选译");
-			// 图标由 CSS 变量 --st-fab-icon 提供，便于 Style Settings 直接替换。
 
 			fab.append(status, toggle);
 			// 阻止事件冒泡到弹窗背景，避免点击悬浮球被 Obsidian 当作「点击弹窗外部」而关闭弹窗。
@@ -1137,15 +1949,6 @@ export default class SettingsPageTranslator extends Plugin {
 			statusEl.classList.toggle("is-cancelable", state === "running");
 			statusEl.classList.toggle("has-preview", showPreview);
 		}
-		this.syncFabImage();
-	}
-
-	/** 配置了背景图片（插件内或 Style Settings）时隐藏文字图标。 */
-	private syncFabImage(): void {
-		const fab = this.fabEl;
-		if (!fab) return;
-		const image = getComputedStyle(fab).getPropertyValue("--st-fab-image").trim();
-		fab.classList.toggle("has-image", !!image && image !== "none");
 	}
 
 	/** 悬浮球上显示的当前原文预览：压缩空白并截断，避免气泡过长。 */
@@ -1163,43 +1966,23 @@ export default class SettingsPageTranslator extends Plugin {
 		fab.classList.toggle("is-flip", rect.left + rect.width / 2 < window.innerWidth / 2);
 	}
 
-	/** Style Settings 保存过同名变量时返回 true，此时外部设置优先。 */
-	private hasExternalFabVar(name: string): boolean {
-		const body = document.body;
-		if (!body) return false;
-		return getComputedStyle(body).getPropertyValue(name).trim() !== "";
-	}
-
-	/** 应用尺寸、样式与不透明度。样式由 styles.css 里的 st-fab--xxx class 驱动。 */
+	/** 应用悬浮球外观：预设模式、尺寸档位与不透明度。 */
 	private applyFabAppearance(): void {
 		const fab = this.fabEl;
 		if (!fab) return;
-		const { fabSize, fabOpacity, activeStyleId, fabIcon, fabImage, fabColor } = this.settings;
-		// 交给 Style Settings 时不再写内联样式；在 Style Settings 里保存过的变量同样优先，
-		// 这样调整大小、不透明度等滑块时能立即生效。
-		const custom = this.settings.fabUseStyleSettings === true;
-		const externalSize = custom || this.hasExternalFabVar("--st-fab-size");
-		const externalOpacity = custom || this.hasExternalFabVar("--st-fab-opacity");
-		const externalBg = custom || this.hasExternalFabVar("--st-fab-bg");
-		const externalIcon = custom || this.hasExternalFabVar("--st-fab-icon");
-		const externalImage = custom || this.hasExternalFabVar("--st-fab-image");
-		fab.classList.toggle("is-small", !externalSize && fabSize === "small");
-		fab.classList.toggle("is-medium", !externalSize && fabSize === "medium");
-		fab.classList.toggle("is-large", !externalSize && fabSize === "large");
-		fab.style.removeProperty("--st-fab-opacity");
-		if (!externalOpacity) fab.style.setProperty("--st-fab-opacity", String(fabOpacity));
-		fab.style.removeProperty("--st-fab-icon");
-		if (!externalIcon && fabIcon.trim()) fab.style.setProperty("--st-fab-icon", JSON.stringify(fabIcon.trim()));
-		fab.style.removeProperty("--st-fab-image");
-		if (!externalImage && fabImage.trim()) {
-			fab.style.setProperty("--st-fab-image", `url("${fabImage.trim().replace(/"/g, '\\"')}")`);
+		const { fabSize, fabOpacity, fabPreset, fabShape, fabColor } = this.settings;
+		fab.classList.toggle("is-small", fabSize === "small");
+		fab.classList.toggle("is-medium", fabSize === "medium");
+		fab.classList.toggle("is-large", fabSize === "large");
+		fab.style.setProperty("--st-fab-opacity", String(fabOpacity));
+		fab.style.setProperty("--st-fab-custom", fabColor);
+		fab.style.setProperty("--st-fab-custom-fg", fabContrastColor(fabColor));
+		for (const preset of FAB_PRESETS) {
+			fab.classList.toggle(`st-fab--${preset.id}`, preset.id === fabPreset);
 		}
-		fab.style.removeProperty("--st-fab-bg");
-		if (!externalBg && fabColor.trim()) fab.style.setProperty("--st-fab-bg", fabColor.trim());
-		fab.classList.toggle("st-fab--accent", activeStyleId === "accent");
-		fab.classList.toggle("st-fab--glass", activeStyleId === "glass");
-		fab.classList.toggle("st-fab--outline", activeStyleId === "outline");
-		this.syncFabImage();
+		for (const shape of FAB_SHAPES) {
+			fab.classList.toggle(`is-${shape.id}`, shape.id === fabShape);
+		}
 	}
 
 	/** 清除记住的位置，让悬浮球回到默认的右下角。 */
@@ -1264,6 +2047,7 @@ export default class SettingsPageTranslator extends Plugin {
 				this.fabSuppressClickUntil = Date.now() + 300;
 				const rect = fab.getBoundingClientRect();
 				this.saveFabPosition(rect.left / window.innerWidth, rect.top / window.innerHeight);
+				this.applyFabPosition();
 				this.updateFabOrientation();
 			} else if (ev.type === "pointerup") {
 				// 轻点交给随后的 click 处理，避免在 pointerup 阶段打开弹窗后又被本次点击关闭。
@@ -1272,10 +2056,11 @@ export default class SettingsPageTranslator extends Plugin {
 					const tappedAt = Date.now();
 					// 极少数 WebView 会吞掉 click，延迟补一次兜底。
 					window.setTimeout(() => {
-						if (this.reviewModal) return;
+						// click 已正常触发过任意轻点动作时不再补发（与具体动作无关）。
+						if (this.lastFabTapAt >= tappedAt) return;
 						if (this.fabSuppressClickUntil > tappedAt) return;
 						if (!this.fabEl?.isConnected) return;
-						this.openReview();
+						this.performFabTap();
 					}, 500);
 				}
 			}
@@ -1318,7 +2103,7 @@ export default class SettingsPageTranslator extends Plugin {
 		new Notice(
 			enabled
 				? "悬浮球已开启，将在设置页和插件弹窗显示"
-				: "悬浮球已关闭，可通过命令面板「开启悬浮球」重新开启"
+				: "悬浮球已关闭，可在「设置 → 悬浮球与快捷入口」中重新开启"
 		);
 	}
 
@@ -1354,6 +2139,8 @@ export default class SettingsPageTranslator extends Plugin {
 		for (const manifest of manifests) {
 			const author = manifest.author?.trim();
 			const version = manifest.version?.trim();
+			// 自动收集已安装插件的名称：插件名属于产品名，始终保持原文不翻译。
+			add(manifest.name);
 			add(author);
 			add(version);
 			if (author) {
@@ -1379,69 +2166,9 @@ export default class SettingsPageTranslator extends Plugin {
 		return false;
 	}
 
-	private isTranslatable(
-		text: string,
-		lang: string,
-		parent?: Element | null,
-		owner?: string | null
-	): boolean {
-		const value = text.trim();
-		if (this.isExcluded(value)) return false;
-		const letterCount = value.match(/\p{L}/gu)?.length ?? 0;
-		// 一到两个字符（如 A、OK、AI）默认不翻译；按钮、标签等控件里的短文本仍可翻译。
-		if (letterCount < 3) {
-			if (letterCount < 2 || !parent) return false;
-			if (!parent.closest(SettingsPageTranslator.SHORT_TEXT_SELECTOR)) return false;
-		}
-		// 纯模型名、文件扩展名、缩写等专业名词保持原文。
-		if (isProtectedTerm(value)) return false;
-		if (/^https?:\/\//i.test(value)) return false;
-		if (/^[\w.-]+\.(png|jpe?g|gif|svg|css|js|json|md)$/i.test(value)) return false;
-		// 版本号、作者及已安装插件清单中的元数据默认保留原文。
-		if (/^(?:(?:version|ver\.?|v|版本(?:号)?)\s*[:：]?\s*)?\d+(?:\.\d+){1,3}(?:[-+][\w.-]+)?$/i.test(value)) return false;
-		if (/^(?:by|author(?:ed\s+by)?|written\s+by|developed\s+by|作者)\s*[:：]?\s+\S.{0,120}$/i.test(value)) return false;
-		if (this.pluginMetadata.has(value.toLowerCase())) return false;
-		// 已是缓存中的译文，不再二次翻译（覆盖非中日韩目标语言的场景）。
-		if (this.cache.isTranslation(lang, value, owner)) return false;
-		return !looksTranslated(value, lang);
-	}
-
-	/** 编译后的正则排除规则；设置变化后自动重建，并叠加当前插件的专属规则。 */
-	private getExcludeRegexps(): RegExp[] {
-		const id = this.getContextPluginId();
-		const pluginPatterns = id ? this.settings.pluginProfiles[id]?.excludePatterns ?? [] : [];
-		const patterns = [...(this.settings.excludePatterns ?? []), ...pluginPatterns];
-		const key = patterns.join("\n");
-		if (this.excludeCache?.key === key) return this.excludeCache.regexps;
-		const regexps: RegExp[] = [];
-		for (const pattern of patterns) {
-			if (!pattern.trim()) continue;
-			try {
-				regexps.push(new RegExp(pattern, "i"));
-			} catch {
-				/* 无效规则在编辑时已拦截，这里直接忽略 */
-			}
-		}
-		this.excludeCache = { key, regexps };
-		return regexps;
-	}
-
-	/** 是否命中排除规则；同时尝试去掉外层括号后匹配。 */
-	private isExcluded(text: string): boolean {
-		const value = text.trim();
-		if (!value) return false;
-		const candidates = [value];
-		const stripped = value
-			.replace(/^[（(\[【]\s*/, "")
-			.replace(/\s*[）)\]】]$/, "");
-		if (stripped !== value) candidates.push(stripped);
-		return this.getExcludeRegexps().some((regexp) =>
-			candidates.some((candidate) => regexp.test(candidate))
-		);
-	}
-
-	/** 用户内容选择器：逐条校验，非法项忽略；用户清空时不排除任何区域。 */
-	private getUserContentSelector(): string {
+	/** 用户内容保护选择器：逐条校验，非法项忽略；关闭保护时返回空字符串。 */
+	getUserContentSelector(): string {
+		if (!this.settings.protectUserContent) return "";
 		const list = this.settings.userContentSelectors ?? [];
 		const key = list.join("\n");
 		if (this.userContentCache?.key === key) return this.userContentCache.selector;
@@ -1453,21 +2180,104 @@ export default class SettingsPageTranslator extends Plugin {
 				document.createDocumentFragment().querySelector(selector);
 				valid.push(selector);
 			} catch {
-				// 非法选择器在编辑时已提示，这里直接忽略，避免整页扫描中断。
+				// 非法选择器直接忽略，避免打断整页扫描。
 			}
 		}
-		const selector = valid.length > 0
-			? valid.join(", ")
-			: key.trim() === ""
-				? ""
-				: DEFAULT_USER_CONTENT_SELECTORS.join(", ");
+		const selector = valid.join(", ");
 		this.userContentCache = { key, selector };
 		return selector;
 	}
 
+	/** 是否属于用户创建的内容（模板名、预设名、选项名、标签等），这类文字保持原文。 */
 	private isUserContent(el: Element): boolean {
 		const selector = this.getUserContentSelector();
 		return selector !== "" && el.closest(selector) !== null;
+	}
+
+	/** 修改用户内容保护设置后：恢复被保护区域里已有的译文并重新扫描。 */
+	applyUserContentSettings(): void {
+		this.userContentCache = null;
+		const root = this.modalEl;
+		if (!root || !root.isConnected) return;
+		this.revertUserContent(root);
+		this.suppressNetworkScanUntil = Date.now() + 1500;
+		void this.scan(false, false);
+	}
+
+	/** 把命中选择器的区域恢复为原文（开启保护时清理残留译文）。 */
+	private revertUserContent(root: HTMLElement): boolean {
+		const selector = this.getUserContentSelector();
+		if (!selector) return false;
+		let changed = false;
+		const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+		let current: Node | null = walker.nextNode();
+		while (current) {
+			const node = current as Text;
+			current = walker.nextNode();
+			const parent = node.parentElement;
+			if (!parent || !this.isUserContent(parent)) continue;
+			const original = this.originalByNode.get(node);
+			if (original === undefined) continue;
+			const value = node.nodeValue ?? "";
+			const leading = value.match(/^\s*/)?.[0] ?? "";
+			const trailing = value.match(/\s*$/)?.[0] ?? "";
+			const next = `${leading}${original}${trailing}`;
+			if (next !== value) {
+				node.nodeValue = next;
+				changed = true;
+			}
+			this.originalByNode.delete(node);
+			this.handledTextByNode.delete(node);
+		}
+		for (const el of Array.from(root.querySelectorAll<HTMLElement>("option, optgroup, [role='option']"))) {
+			if (!this.isUserContent(el)) continue;
+			const original = el.getAttribute("data-st-orig-option") ?? "";
+			if (!original) continue;
+			if (el.tagName.toUpperCase() === "OPTGROUP") {
+				if ((el as HTMLOptGroupElement).label !== original) {
+					(el as HTMLOptGroupElement).label = original;
+					changed = true;
+				}
+			} else if ((el.textContent ?? "").trim() !== original) {
+				el.textContent = original;
+				changed = true;
+			}
+			el.removeAttribute("data-st-option");
+			el.removeAttribute("data-st-orig-option");
+		}
+		return changed;
+	}
+
+	private isTranslatable(
+		text: string,
+		lang: string,
+		parent?: Element | null,
+		owner?: string | null
+	): boolean {
+		const value = text.trim();
+		const letterCount = value.match(/\p{L}/gu)?.length ?? 0;
+		// 一到两个字符（如 A、OK、AI）默认不翻译；按钮、标签等控件里的短文本仍可翻译。
+		if (letterCount < 3) {
+			if (letterCount < 2 || !parent) return false;
+			if (!parent.closest(SettingsPageTranslator.SHORT_TEXT_SELECTOR)) return false;
+		}
+		// 纯模型名、文件扩展名、缩写等专业名词保持原文。
+		if (isProtectedTerm(value)) return false;
+		if (/^https?:\/\//i.test(value)) return false;
+		if (/^[\w.-]+\.(png|jpe?g|gif|svg|css|js|json|md)$/i.test(value)) return false;
+		// 非语言片段保持原文：MIME 类型、花括号占位符、格式化占位符、快捷键与邮箱。
+		if (/^(?:text|application|image|audio|video|font)\/[\w.+-]+$/i.test(value)) return false;
+		if (/^\{\{[^}]*\}\}$/.test(value) || /^\{[^}]+\}$/.test(value)) return false;
+		if (/^(?:%[sd]|\$\{[^}]+\})$/.test(value)) return false;
+		if (isHotkeyText(value)) return false;
+		if (/^\S+@\S+\.\S+$/.test(value)) return false;
+		// 插件名、版本号、作者及已安装插件清单中的元数据默认保留原文。
+		if (/^(?:(?:version|ver\.?|v|版本(?:号)?)\s*[:：]?\s*v?)?\d+(?:\.\d+){1,3}(?:[-+][\w.-]+)?$/i.test(value)) return false;
+		if (/^(?:by|author(?:ed\s+by)?|written\s+by|developed\s+by|作者)\s*[:：]?\s+\S.{0,120}$/i.test(value)) return false;
+		if (this.pluginMetadata.has(value.toLowerCase())) return false;
+		// 已是缓存中的译文，不再二次翻译（覆盖非中日韩目标语言的场景）。
+		if (this.cache.isTranslation(lang, value, owner)) return false;
+		return !looksTranslated(value, lang);
 	}
 
 	/** 同一原文在不同目标语言下要分开记录，避免切换语言时把旧结果写回。 */
@@ -1475,17 +2285,6 @@ export default class SettingsPageTranslator extends Plugin {
 		return `${lang}\u0000${text}`;
 	}
 
-
-	/** 排除规则变化后：恢复被排除内容为原文，并按缓存重新同步页面。 */
-	reapplyExclusions(): void {
-		if (!this.modalEl || !this.modalEl.isConnected) {
-			this.scheduleScan();
-			return;
-		}
-		this.revertSkipped(this.modalEl);
-		this.suppressNetworkScanUntil = Date.now() + 1500;
-		void this.scan(false, false);
-	}
 
 	/**
 	 * 目标语言变化时，把页面上已有的旧译文恢复为原文，
@@ -1505,19 +2304,101 @@ export default class SettingsPageTranslator extends Plugin {
 		this.restoreTranslatedOptions(root);
 	}
 
+	/**
+	 * 日期时间等动态节点被插件改写后，直接用已缓存的译文模板回填当前值，
+	 * 不必等待防抖重扫，也不会再请求翻译接口。
+	 */
+	private reapplyDynamicMutation(node: Text): void {
+		const root = this.modalEl;
+		if (!root || !root.isConnected || !root.contains(node)) return;
+		if (!this.isEnabledHere()) return;
+		if (this.isHandledNode(node)) return;
+		// 只接管之前由本插件翻译过、随后被外部插件改写的节点。
+		if (!this.originalByNode.has(node)) return;
+		const raw = node.nodeValue ?? "";
+		const value = raw.trim();
+		if (!value) return;
+		const parent = node.parentElement;
+		if (!parent) return;
+		if (SKIP_TAGS.has(parent.tagName.toUpperCase())) return;
+		if (parent.closest("[contenteditable]:not([contenteditable='false'])")) return;
+		if (parent.closest("[data-st-skip]")) return;
+		if (this.isUserContent(parent)) return;
+		const dynamic = buildDynamicTemplate(value);
+		if (!dynamic) return;
+		const lang = this.getTargetLang();
+		const owner = this.getContextPluginId(root);
+		if (this.isSkippedHere(value, owner ?? undefined)) return;
+		const matcher = this.createControlMatcher(owner ?? undefined);
+		if (matcher?.matches(parent) || matcher?.matchesText(value)) return;
+		const cacheAny = this.cache as unknown as {
+			getTemplate?: (template: string, lang: string, owner?: string | null) => string | undefined;
+		};
+		if (typeof cacheAny.getTemplate !== "function") return;
+		const template = cacheAny.getTemplate(dynamic.template, lang, owner);
+		if (!template) return;
+		const filled = applyDynamicTemplate(template, dynamic.values);
+		if (!filled) return;
+		const leading = raw.match(/^\s*/)?.[0] ?? "";
+		const trailing = raw.match(/\s*$/)?.[0] ?? "";
+		const next = `${leading}${filled}${trailing}`;
+		if (next === raw) return;
+		node.nodeValue = next;
+		this.originalByNode.set(node, value);
+		this.handledTextByNode.set(node, next);
+	}
+
 	private restoreTranslatedText(root: HTMLElement): void {
 		const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
 		let current: Node | null = walker.nextNode();
 		while (current) {
 			const node = current as Text;
 			current = walker.nextNode();
-			const original = this.originalByNode.get(node);
-			if (original === undefined) continue;
+			const stored = this.originalByNode.get(node);
+			if (stored === undefined) continue;
+			const original = stored.trim();
 			const value = node.nodeValue ?? "";
+			// 命令面板标题会保存各文本节点的原始内容（含空格），原样写回以还原分段空白。
+			if (stored !== original) {
+				if (value !== stored) node.nodeValue = stored;
+				continue;
+			}
 			const leading = value.match(/^\s*/)?.[0] ?? "";
 			const trailing = value.match(/\s*$/)?.[0] ?? "";
 			const next = `${leading}${original}${trailing}`;
 			if (next !== value) node.nodeValue = next;
+		}
+	}
+
+	/** 当前所有可见的弹窗/菜单/设置根，用于关闭翻译时统一恢复原文。 */
+	private collectVisibleRoots(): HTMLElement[] {
+		const roots = new Set<HTMLElement>();
+		if (this.modalEl?.isConnected) roots.add(this.modalEl);
+		const selector =
+			".modal-container, .prompt, .style-settings-container, " +
+			'.workspace-leaf-content[data-type="style-settings"], .menu, .menu-container';
+		for (const el of Array.from(document.querySelectorAll<HTMLElement>(selector))) {
+			if (!el.isConnected || el.getClientRects().length === 0) continue;
+			if (el.closest("[data-st-skip]")) continue;
+			if (el.matches(".modal-container") && el.querySelector(".modal[data-st-skip]")) continue;
+			if (el.matches(".modal-container") && el.querySelector(".modal") === null) continue;
+			roots.add(el);
+		}
+		return Array.from(roots);
+	}
+
+	private isEnabledForRoot(root: HTMLElement): boolean {
+		const id = this.getContextPluginId(root);
+		const override = id ? this.settings.pluginProfiles[id]?.enabled : undefined;
+		return override ?? this.settings.enabled;
+	}
+
+	/** 把当前所有已停用翻译的页面/弹窗恢复为原文，避免关闭后译文仍残留。 */
+	private restoreDisabledRoots(): void {
+		for (const root of this.collectVisibleRoots()) {
+			if (this.isEnabledForRoot(root)) continue;
+			this.restoreTranslatedText(root);
+			this.restoreTranslatedOptions(root);
 		}
 	}
 
@@ -1667,13 +2548,14 @@ export default class SettingsPageTranslator extends Plugin {
 		if (slots.length < 2) return false;
 		const total = slots.reduce((sum, slot) => sum + slot.original.length, 0);
 		if (total > 400) return false;
-		if (block.querySelector("input, textarea, select, br, svg, img, video, canvas, [data-st-skip], [contenteditable='true']")) {
+		if (block.querySelector("input, textarea, select, br, svg, img, video, canvas, [data-st-skip], [contenteditable]:not([contenteditable='false'])")) {
 			return false;
 		}
+		const userSelector = this.getUserContentSelector();
+		if (userSelector && block.querySelector(userSelector)) return false;
 		return slots.every(
 			(slot) =>
 				/\p{L}/u.test(slot.original) &&
-				!this.isExcluded(slot.original) &&
 				!looksTranslated(slot.original, lang) &&
 				!this.cache.isTranslation(lang, slot.original)
 		);
@@ -1701,15 +2583,19 @@ export default class SettingsPageTranslator extends Plugin {
 	): {
 		textJobs: Map<string, TextGroups>;
 		optionJobs: Map<string, OptionTarget[]>;
+		paletteJobs: Map<string, PaletteTarget[]>;
 		visible: Set<string>;
 	} {
 		const pluginId = owner === undefined ? this.getContextPluginId(root) : owner;
 		this.cache.activate(pluginId);
 		const textJobs = new Map<string, TextGroups>();
 		const optionJobs = new Map<string, OptionTarget[]>();
+		const paletteJobs = new Map<string, PaletteTarget[]>();
 		const visible = new Set<string>();
 		const loose = mode === "review";
 		const communityOnly = !loose && this.isCommunityPluginsRoot(root);
+		const paletteRoot = this.isInsideCommandPalette(root);
+		const controlMatcher = this.createControlMatcher(pluginId);
 
 		// 先按块归集候选节点，再决定整块翻译还是逐节点翻译。
 		const slotsByBlock = new Map<HTMLElement, TextSlot[]>();
@@ -1728,10 +2614,21 @@ export default class SettingsPageTranslator extends Plugin {
 			if (!parent) continue;
 			if (SKIP_TAGS.has(parent.tagName.toUpperCase())) continue;
 			// 输入区域不参与匹配，避免把用户输入当成正文。
-			if (parent.closest("[contenteditable='true']")) continue;
-			// 用户创建的项目名保持原文，避免翻译后与原意不符。
-			if (this.isUserContent(parent)) continue;
+			if (parent.closest("[contenteditable]:not([contenteditable='false'])")) continue;
 			if (parent.closest("[data-st-skip]")) continue;
+			// 用户创建的内容（模板名、预设名、选项名等）保持原文。
+			if (this.isUserContent(parent)) continue;
+			// 快捷键组合与按键提示保持原文，不翻译也不列入选译。
+			if (parent.closest(".setting-hotkey") || isHotkeyText(value)) continue;
+			// 命令面板的建议标题和插件名前缀单独按完整命令标签处理，避免拆散标题或翻译前缀。
+			if (paletteRoot && parent.closest(".suggestion-prefix, .suggestion-title")) continue;
+			// 被用户设为「不翻译」的控件：跳过其内部文本，不标记为已处理，恢复后可直接重新翻译。
+			if (
+				controlMatcher?.matches(parent) ||
+				controlMatcher?.matchesText(value)
+			) {
+				continue;
+			}
 
 			if (loose) {
 				visible.add(value);
@@ -1790,7 +2687,7 @@ export default class SettingsPageTranslator extends Plugin {
 			this.addTextGroup(textJobs, request, slots);
 		}
 
-		if (communityOnly) return { textJobs, optionJobs, visible };
+		if (communityOnly) return { textJobs, optionJobs, paletteJobs, visible };
 
 		// 下拉选项：原生 <select> 的 <option>、<optgroup label>，以及 ARIA 自绘列表的 role="option"。
 		// TreeWalker 被 SKIP_TAGS 里的 SELECT/OPTION 挡住了，所以单独 query 一次。
@@ -1801,6 +2698,8 @@ export default class SettingsPageTranslator extends Plugin {
 		);
 		for (const el of Array.from(optElems)) {
 			if (el.closest("[data-st-skip]")) continue;
+			if (this.isUserContent(el)) continue;
+			if (controlMatcher?.matches(el)) continue;
 			if (!loose && this.isMetadataElement(el)) continue;
 			let original: string;
 			let kind: OptionTarget["kind"];
@@ -1816,6 +2715,7 @@ export default class SettingsPageTranslator extends Plugin {
 				kind = "aria-option";
 			}
 			if (!original) continue;
+			if (controlMatcher?.matchesText(el.getAttribute("data-st-orig-option") ?? original)) continue;
 			if (loose) {
 				visible.add(original);
 				if (this.cache.isTranslation(lang, original, pluginId)) continue;
@@ -1829,7 +2729,145 @@ export default class SettingsPageTranslator extends Plugin {
 			else optionJobs.set(original, [{ el, kind }]);
 		}
 
-		return { textJobs, optionJobs, visible };
+		// 命令面板：每条建议按完整命令标签（含插件名前缀）统一缓存，与快捷键设置页共用同一译文。
+		if (paletteRoot) {
+			const titles = new Set<HTMLElement>();
+			if (root.matches(".suggestion-title")) titles.add(root);
+			for (const title of Array.from(root.querySelectorAll<HTMLElement>(".suggestion-title"))) {
+				titles.add(title);
+			}
+			for (const title of titles) {
+				if (title.closest("[data-st-skip]")) continue;
+				const nodes = this.paletteTitleNodes(title);
+				if (nodes.length === 0) continue;
+				const titleText = this.readPaletteTitle(title);
+				if (!titleText || !/\p{L}/u.test(titleText)) continue;
+				if (looksTranslated(titleText, lang)) continue;
+				// 已由本插件写入译文的条目不重复采集；恢复原文后（含高亮分段的多节点）仍可重新采集。
+				if (nodes.some((node) => this.originalByNode.has(node))) {
+					const originalTitle = nodes
+						.map((node) => this.originalByNode.get(node) ?? node.nodeValue ?? "")
+						.join("")
+						.replace(/\s+/g, " ")
+						.trim();
+					if (titleText !== originalTitle) continue;
+				}
+				const item = title.closest<HTMLElement>(".suggestion-item");
+				const prefixEl =
+					item?.querySelector(".suggestion-prefix") ?? title.querySelector(".suggestion-prefix");
+				const prefix = (prefixEl?.textContent ?? "").trim().replace(/[:：]\s*$/, "").trim();
+				const fullText = prefix ? `${prefix}: ${titleText}` : titleText;
+				if (!loose && !this.isTranslatable(titleText, lang, title, pluginId)) continue;
+				if (!loose && (this.isSkippedHere(titleText, pluginId) ||
+					(fullText !== titleText && this.isSkippedHere(fullText, pluginId)))) continue;
+				if (loose) {
+					visible.add(titleText);
+					visible.add(fullText);
+				}
+				if (this.cache.isTranslation(lang, titleText, pluginId)) continue;
+				if (fullText !== titleText && this.cache.isTranslation(lang, fullText, pluginId)) continue;
+				const target: PaletteTarget = { title, prefix, originalTitle: titleText };
+				const targets = paletteJobs.get(fullText);
+				if (targets) targets.push(target);
+				else paletteJobs.set(fullText, [target]);
+			}
+		}
+
+		return { textJobs, optionJobs, paletteJobs, visible };
+	}
+
+	/** 恢复单个下拉选项/分组标签的原文，并清除译文标记。 */
+	private restoreOptionElement(el: HTMLElement): boolean {
+		const original = el.getAttribute("data-st-orig-option") ?? "";
+		if (!original) return false;
+		let changed = false;
+		if (el.tagName.toUpperCase() === "OPTGROUP") {
+			const group = el as HTMLOptGroupElement;
+			if (group.label !== original) {
+				group.label = original;
+				changed = true;
+			}
+		} else {
+			const cur = (el.textContent ?? "").trim();
+			if (cur !== original) {
+				el.textContent = original;
+				changed = true;
+			}
+		}
+		el.removeAttribute("data-st-option");
+		el.removeAttribute("data-st-orig-option");
+		return changed;
+	}
+
+	/** 把某个控件（设置项/按钮/下拉框）内已翻译的文本与选项恢复为原文。 */
+	private revertControlElement(element: Element): boolean {
+		let changed = false;
+		const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+		let current: Node | null = walker.nextNode();
+		while (current) {
+			const node = current as Text;
+			current = walker.nextNode();
+			const original = this.originalByNode.get(node);
+			if (original === undefined) continue;
+			const value = node.nodeValue ?? "";
+			const leading = value.match(/^\s*/)?.[0] ?? "";
+			const trailing = value.match(/\s*$/)?.[0] ?? "";
+			const next = `${leading}${original}${trailing}`;
+			if (next !== value) {
+				node.nodeValue = next;
+				changed = true;
+			}
+			this.originalByNode.delete(node);
+			this.handledTextByNode.delete(node);
+		}
+		const options = new Set<HTMLElement>();
+		if (element.matches("[data-st-orig-option]")) options.add(element as HTMLElement);
+		for (const opt of Array.from(element.querySelectorAll<HTMLElement>("[data-st-orig-option]"))) {
+			options.add(opt);
+		}
+		for (const opt of options) {
+			if (this.restoreOptionElement(opt)) changed = true;
+		}
+		return changed;
+	}
+
+	/** 扫描前恢复所有被设为「不翻译」的控件内容，避免旧译文残留。 */
+	private revertDisabledControls(root: HTMLElement): boolean {
+		const matcher = this.createControlMatcher(this.getContextPluginId(root));
+		if (!matcher) return false;
+		let changed = false;
+		const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+		let current: Node | null = walker.nextNode();
+		while (current) {
+			const node = current as Text;
+			current = walker.nextNode();
+			const original = this.originalByNode.get(node);
+			const parent = node.parentElement;
+			if (original === undefined || !parent) continue;
+			const value = node.nodeValue ?? "";
+			if (
+				!matcher.matches(parent) &&
+				!matcher.matchesText(original) &&
+				!matcher.matchesText(value)
+			) {
+				continue;
+			}
+			const leading = value.match(/^\s*/)?.[0] ?? "";
+			const trailing = value.match(/\s*$/)?.[0] ?? "";
+			const next = `${leading}${original}${trailing}`;
+			if (next !== value) {
+				node.nodeValue = next;
+				changed = true;
+			}
+			this.originalByNode.delete(node);
+			this.handledTextByNode.delete(node);
+		}
+		for (const el of Array.from(root.querySelectorAll<HTMLElement>("[data-st-orig-option]"))) {
+			const original = el.getAttribute("data-st-orig-option") ?? "";
+			if (!matcher.matches(el) && !matcher.matchesText(original)) continue;
+			if (this.restoreOptionElement(el)) changed = true;
+		}
+		return changed;
 	}
 
 	/**
@@ -1845,7 +2883,7 @@ export default class SettingsPageTranslator extends Plugin {
 			const node = n as Text;
 			n = walker.nextNode();
 			const original = this.originalByNode.get(node);
-			if (!original || !(this.isSkippedHere(original) || this.isExcluded(original))) continue;
+			if (!original || !this.isSkippedHere(original)) continue;
 			const cur = node.nodeValue ?? "";
 			const leading = cur.match(/^\s*/)?.[0] ?? "";
 			const trailing = cur.match(/\s*$/)?.[0] ?? "";
@@ -1861,7 +2899,7 @@ export default class SettingsPageTranslator extends Plugin {
 		// 下拉选项 / 自绘列表项的原文恢复
 		for (const el of Array.from(root.querySelectorAll<HTMLElement>("[data-st-orig-option]"))) {
 			const original = el.getAttribute("data-st-orig-option") ?? "";
-			if (!original || !(this.isSkippedHere(original) || this.isExcluded(original))) continue;
+			if (!original || !this.isSkippedHere(original)) continue;
 			if (el.tagName.toUpperCase() === "OPTGROUP") {
 				const cur = (el as HTMLOptGroupElement).label;
 				if (cur !== original) {
@@ -1881,31 +2919,32 @@ export default class SettingsPageTranslator extends Plugin {
 		return changed;
 	}
 
-	/** 用户命名的项目名一旦被旧缓存翻译过，恢复成原文并停止后续翻译。 */
-	private revertUserContent(root: HTMLElement): boolean {
-		const selector = this.getUserContentSelector();
-		if (!selector) return false;
+	/**
+	 * 快捷键文本（如 Alt + Enter、Ctrl + ,）不参与翻译：
+	 * 若节点此前被翻译过则恢复为原文，并清理节点记录。
+	 */
+	private revertHotkeyText(root: HTMLElement): boolean {
 		let changed = false;
-		const hosts = root.querySelectorAll<HTMLElement>(selector);
-		for (const host of Array.from(hosts)) {
-			const walker = document.createTreeWalker(host, NodeFilter.SHOW_TEXT);
-			let n: Node | null = walker.nextNode();
-			while (n) {
-				const node = n as Text;
-				n = walker.nextNode();
-				const original = this.originalByNode.get(node);
-				if (original === undefined) continue;
-				const cur = node.nodeValue ?? "";
-				const leading = cur.match(/^\s*/)?.[0] ?? "";
-				const trailing = cur.match(/\s*$/)?.[0] ?? "";
-				const next = `${leading}${original}${trailing}`;
-				if (next !== cur) {
-					node.nodeValue = next;
-					changed = true;
-				}
-				this.originalByNode.delete(node);
-				this.handledTextByNode.set(node, original);
+		const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+		let current: Node | null = walker.nextNode();
+		while (current) {
+			const node = current as Text;
+			current = walker.nextNode();
+			const original = this.originalByNode.get(node);
+			if (original === undefined) continue;
+			const parent = node.parentElement;
+			if (!parent) continue;
+			if (!parent.closest(".setting-hotkey") && !isHotkeyText(original)) continue;
+			const raw = node.nodeValue ?? "";
+			const leading = raw.match(/^\s*/)?.[0] ?? "";
+			const trailing = raw.match(/\s*$/)?.[0] ?? "";
+			const next = `${leading}${original}${trailing}`;
+			if (next !== raw) {
+				node.nodeValue = next;
+				changed = true;
 			}
+			this.originalByNode.delete(node);
+			this.handledTextByNode.delete(node);
 		}
 		return changed;
 	}
@@ -1918,27 +2957,20 @@ export default class SettingsPageTranslator extends Plugin {
 	async collectPageStrings(
 		onProgress?: (scanned: number) => void,
 		isCancelled?: () => boolean,
-		force = false
+		scope?: HTMLElement | null
 	): Promise<ReviewString[] | null> {
 		if (!this.modalEl || !this.modalEl.isConnected) this.syncModal();
-		const root = this.modalEl;
-		if (!root) return null;
+		const pageRoot = this.modalEl;
+		if (!pageRoot) return null;
+		const root = scope && scope.isConnected && pageRoot.contains(scope) ? scope : pageRoot;
 		const lang = this.getTargetLang();
 		this.syncTargetLanguage(lang);
-		const owner = this.getContextPluginId(root) ?? null;
+		const owner = this.getContextPluginId(pageRoot) ?? null;
 		this.cache.activate(owner);
+		const controlMatcher = this.createControlMatcher(owner);
+		const paletteRoot = this.isInsideCommandPalette(root);
 
-		// 同一页面、同一目标语言且结构/规则未变时，直接复用上次提取的清单；
-		// 译文与忽略状态每次都会重新读取，因此编辑后无需重扫整个页面。
-		const signature = this.reviewSignature(root, lang);
-		if (!force) {
-			const snapshot = this.snapshotItems(owner, lang, signature);
-			if (snapshot) {
-				onProgress?.(0);
-				return snapshot;
-			}
-		}
-
+		// 选译每次都实时采集当前页面，缓存目录只保留按插件分文件的译文。
 		const yieldToUi = () => new Promise<void>((resolve) => window.setTimeout(resolve, 0));
 
 		const texts = new Map<string, ReviewString>();
@@ -1961,10 +2993,14 @@ export default class SettingsPageTranslator extends Plugin {
 				parent &&
 				!SKIP_TAGS.has(parent.tagName.toUpperCase()) &&
 				// 输入区域不参与匹配，避免把用户输入当成正文。
-				!parent.closest("[contenteditable='true']") &&
-				// 用户创建的项目名保持原文，避免翻译后与原意不符。
+				!parent.closest("[contenteditable]:not([contenteditable='false'])") &&
+				!parent.closest("[data-st-skip]") &&
 				!this.isUserContent(parent) &&
-				!parent.closest("[data-st-skip]")
+				!parent.closest(".setting-hotkey") &&
+				!isHotkeyText(value) &&
+				!(paletteRoot && parent.closest(".suggestion-prefix, .suggestion-title")) &&
+				!controlMatcher?.matches(parent) &&
+				!controlMatcher?.matchesText(value)
 			) {
 				visible.add(value);
 				// 选译不清洗规则，只跳过已经写入的译文。
@@ -1989,12 +3025,16 @@ export default class SettingsPageTranslator extends Plugin {
 		);
 		for (let index = 0; index < optElems.length; index += 1) {
 			const el = optElems[index];
-			if (!el.closest("[data-st-skip]")) {
+			if (!el.closest("[data-st-skip]") && !this.isUserContent(el)) {
 				const tag = el.tagName.toUpperCase();
 				const original = tag === "OPTGROUP"
 					? (el as HTMLOptGroupElement).label.trim()
 					: (el.textContent ?? "").trim();
-				if (original) {
+				if (
+					original &&
+					!controlMatcher?.matches(el) &&
+					!controlMatcher?.matchesText(el.getAttribute("data-st-orig-option") ?? original)
+				) {
 					visible.add(original);
 					if (!this.cache.isTranslation(lang, original, owner) && !options.has(original)) {
 						options.set(original, {
@@ -2011,6 +3051,53 @@ export default class SettingsPageTranslator extends Plugin {
 			}
 		}
 
+		// 命令面板：按完整命令标签（含插件名前缀）列出与编辑，与自动翻译的缓存键保持一致。
+		const paletteReviewed = new Map<string, ReviewString>();
+		if (paletteRoot) {
+			const entries = this.cache.entriesFor(lang, owner);
+			const titles = new Set<HTMLElement>();
+			if (root.matches(".suggestion-title")) titles.add(root);
+			for (const title of Array.from(root.querySelectorAll<HTMLElement>(".suggestion-title"))) {
+				titles.add(title);
+			}
+			for (const title of titles) {
+				if (title.closest("[data-st-skip]")) continue;
+				const nodes = this.paletteTitleNodes(title);
+				if (nodes.length === 0) continue;
+				const titleText = this.readPaletteTitle(title);
+				if (!titleText || !/\p{L}/u.test(titleText)) continue;
+				const item = title.closest<HTMLElement>(".suggestion-item");
+				const prefixEl =
+					item?.querySelector(".suggestion-prefix") ?? title.querySelector(".suggestion-prefix");
+				const prefix = (prefixEl?.textContent ?? "").trim().replace(/[:：]\s*$/, "").trim();
+				const fullText = prefix ? `${prefix}: ${titleText}` : titleText;
+				visible.add(titleText);
+				if (!this.cache.isTranslation(lang, fullText, owner) && !looksTranslated(titleText, lang)) {
+					texts.set(fullText, {
+						text: fullText,
+						cached: this.cache.get(fullText, lang, owner),
+						kind: "text",
+					});
+					continue;
+				}
+				// 当前显示译文：从缓存找回对应的完整命令标签。
+				for (const [original, translated] of entries) {
+					if (!translated) continue;
+					if (prefix && !original.toLowerCase().startsWith(`${prefix.toLowerCase()}:`)) continue;
+					let display = translated.trim();
+					if (prefix) {
+						const match = display.match(/^([^:：\n]{1,80})\s*[:：]\s*/);
+						if (match && match[1].trim().toLowerCase() === prefix.toLowerCase()) {
+							display = display.slice(match[0].length).trim();
+						}
+					}
+					if (display !== titleText) continue;
+					paletteReviewed.set(original, { text: original, cached: translated, kind: "text" });
+					break;
+				}
+			}
+		}
+
 		const result = new Map<string, ReviewString>();
 		for (const text of texts.keys()) {
 			if (!/\p{L}/u.test(text)) continue;
@@ -2022,9 +3109,13 @@ export default class SettingsPageTranslator extends Plugin {
 			if (looksTranslated(text, lang)) continue;
 			if (!result.has(text)) result.set(text, options.get(text)!);
 		}
+		for (const [original, item] of paletteReviewed) {
+			if (!result.has(original)) result.set(original, item);
+		}
 		// 页面当前显示的是译文时，把对应的原文也列出来，便于继续修改。
 		for (const [original, translated] of this.cache.entriesFor(lang, owner)) {
 			if (!translated || !visible.has(translated)) continue;
+			if (isHotkeyText(original)) continue;
 			if (result.has(original)) continue;
 			result.set(original, { text: original, cached: translated, kind: "text" });
 		}
@@ -2032,6 +3123,7 @@ export default class SettingsPageTranslator extends Plugin {
 		// 忽略列表里出现在当前页的条目也要列出，便于取消忽略。
 		const profileSkips = owner ? this.settings.pluginProfiles[owner]?.skip ?? [] : [];
 		for (const skipText of [...this.cache.listSkips(), ...profileSkips]) {
+			if (isHotkeyText(skipText)) continue;
 			if (result.has(skipText)) continue;
 			const translated = this.cache.get(skipText, lang, owner);
 			if (visible.has(skipText) || (translated && visible.has(translated))) {
@@ -2040,91 +3132,9 @@ export default class SettingsPageTranslator extends Plugin {
 		}
 
 		onProgress?.(scanned);
-		const items = Array.from(result.values())
-			.filter((item) => !this.isExcluded(item.text))
+		return Array.from(result.values())
 			.map((item) => ({ ...item, skipped: this.isSkippedHere(item.text, owner) }))
 			.sort((a, b) => a.text.localeCompare(b.text));
-		// 提取完成立即保存页面清单，下次打开选译无需重新遍历整个页面。
-		void this.cache.saveReviewSnapshot(owner ?? "", {
-			signature,
-			savedAt: Date.now(),
-			items: items.map((item) => ({
-				text: item.text,
-				kind: item.kind === "option" ? "option" : "text",
-			})),
-		});
-		return items;
-	}
-
-	/** 同步返回上次提取的清单；没有可用快照时返回 null，供弹窗直接渲染。 */
-	peekReviewStrings(): ReviewString[] | null {
-		const root = this.modalEl;
-		if (!root || !root.isConnected) return null;
-		const lang = this.getTargetLang();
-		const owner = this.getContextPluginId(root) ?? null;
-		return this.snapshotItems(owner, lang, this.reviewSignature(root, lang));
-	}
-
-	/** 从内存快照还原清单，并补上最新的译文与忽略状态。 */
-	private snapshotItems(
-		owner: string | null,
-		lang: string,
-		signature: string
-	): ReviewString[] | null {
-		const saved = this.cache.getReviewSnapshot(owner ?? "");
-		if (!saved || saved.signature !== signature) return null;
-		if (Date.now() - saved.savedAt > REVIEW_SNAPSHOT_TTL_MS) return null;
-		return saved.items.map((item) => ({
-			text: item.text,
-			kind: item.kind,
-			cached: this.cache.get(item.text, lang, owner),
-			skipped: this.isSkippedHere(item.text, owner),
-		}));
-	}
-
-	/** 选译快照的失效条件：目标语言、所属插件、页面结构、排除规则、用户内容选择器。 */
-	private reviewSignature(root: HTMLElement, lang: string): string {
-		const pluginId = this.getContextPluginId(root) ?? "";
-		const profile = pluginId ? this.settings.pluginProfiles[pluginId] : undefined;
-		return JSON.stringify([
-			lang,
-			pluginId,
-			this.reviewPageKey(root),
-			this.settings.excludePatterns,
-			profile?.excludePatterns ?? [],
-			this.settings.userContentSelectors,
-		]);
-	}
-
-	/**
-	 * 页面身份：同一插件的不同对话框也需要区分，避免复用成别的页面清单。
-	 * 只读取结构（标签、类名、控件数量），不读取任何可见文字，
-	 * 因此页面被翻译后身份保持不变，不会因为标题变成中文而重新采集。
-	 */
-	private reviewPageKey(root: HTMLElement): string {
-		const parts = [
-			root.getAttribute("data-type") ?? "",
-			root.classList.contains("modal-container") ? "modal" : "panel",
-		];
-		const items = Array.from(root.querySelectorAll<HTMLElement>(".setting-item"));
-		if (items.length === 0) {
-			parts.push(
-				String(root.querySelectorAll("option, optgroup[label], [role='option']").length),
-				String(root.querySelectorAll("input, textarea, select, button").length)
-			);
-		} else {
-			for (const el of items.slice(0, 60)) {
-				parts.push(
-					el.className,
-					String(el.querySelectorAll("input").length),
-					String(el.querySelectorAll("select").length),
-					String(el.querySelectorAll("textarea").length),
-					String(el.querySelectorAll("button").length)
-				);
-			}
-			if (items.length > 60) parts.push(String(items.length));
-		}
-		return parts.join("|");
 	}
 
 	/**
@@ -2145,17 +3155,22 @@ export default class SettingsPageTranslator extends Plugin {
 			void this.savePluginProfile(pluginId, profile, false);
 		}
 		// 插件页面只写该插件的专属名单；其他页面才使用全局忽略名单。
-		if (!pluginId) {
-			const ignored = new Set(this.settings.ignoredStrings ?? []);
-			if (skipped) {
+		if (skipped) {
+			if (!pluginId) {
+				const ignored = new Set(this.settings.ignoredStrings ?? []);
 				ignored.add(value);
 				this.cache.addSkip(value);
-			} else {
-				ignored.delete(value);
-				this.cache.removeSkip(value);
+				this.settings.ignoredStrings = Array.from(ignored).sort((a, b) => a.localeCompare(b));
+				void this.saveData(this.settings);
 			}
-			this.settings.ignoredStrings = Array.from(ignored).sort((a, b) => a.localeCompare(b));
-			void this.saveData(this.settings);
+		} else {
+			// 恢复翻译时同时移除全局忽略，否则全局名单会继续挡住该条目。
+			this.cache.removeSkip(value);
+			const ignored = new Set(this.settings.ignoredStrings ?? []);
+			if (ignored.delete(value)) {
+				this.settings.ignoredStrings = Array.from(ignored).sort((a, b) => a.localeCompare(b));
+				void this.saveData(this.settings);
+			}
 		}
 		if (this.modalEl && this.modalEl.isConnected) {
 			this.revertSkipped(this.modalEl);
@@ -2228,7 +3243,7 @@ export default class SettingsPageTranslator extends Plugin {
 		if (!root || !root.isConnected) return;
 		const lang = this.getTargetLang();
 		const wanted = new Set(texts);
-		const { textJobs, optionJobs } = this.collectTextJobs(root, lang, "review", owner);
+		const { textJobs, optionJobs, paletteJobs } = this.collectTextJobs(root, lang, "review", owner);
 
 		textJobs.forEach((groups, original) => {
 			if (!wanted.has(original)) return;
@@ -2240,20 +3255,27 @@ export default class SettingsPageTranslator extends Plugin {
 			const cached = this.cache.get(original, lang, owner);
 			if (cached) this.applyOptions(targets, cached);
 		});
+		paletteJobs.forEach((targets, original) => {
+			if (!wanted.has(original) && !wanted.has(targets[0]?.originalTitle ?? "")) return;
+			const cached =
+				this.cache.get(original, lang, owner) ??
+				this.cache.get(targets[0]?.originalTitle ?? "", lang, owner);
+			if (cached) this.applyPaletteTargets(targets, cached);
+		});
 	}
 
 	/** 按清单里选中的内容翻译，写入缓存后立即回填；支持中途停止并保留已完成结果。 */
 	async translateForReview(
 		texts: string[],
 		token?: { cancelled: boolean },
-		force = false
+		force = false,
+		onProgress?: (done: number, total: number) => void
 	): Promise<{ done: number; total: number; cancelled: boolean }> {
 		if (this.running) throw new Error("另一轮翻译正在进行，请稍后再试");
 		// 选译是用户显式选择，短文本（On/Off/OK 等）也允许翻译；
-		// 命中排除规则或已经是目标语言的内容不再发送。
+		// 已经是目标语言的内容不再发送。
 		const eligible = texts.filter(
 			(text) =>
-				!this.isExcluded(text) &&
 				/\p{L}/u.test(text) &&
 				!looksTranslated(text, this.getTargetLang()) &&
 				// 已忽略的条目不参与批量翻译，只有「重译」才明确覆盖。
@@ -2278,6 +3300,8 @@ export default class SettingsPageTranslator extends Plugin {
 			this.applyTranslations(cachedTexts, ownerId);
 			applied += cachedTexts.length;
 		}
+		let reported = cachedTexts.length;
+		onProgress?.(reported, texts.length);
 		const pendingTexts = force ? texts : texts.filter((text) => !this.cache.get(text, lang, ownerId));
 		if (pendingTexts.length === 0) {
 			return { done: applied, total: texts.length, cancelled: false };
@@ -2306,6 +3330,8 @@ export default class SettingsPageTranslator extends Plugin {
 					});
 					this.clearFailure(batch, lang);
 					this.resetCooldown();
+					reported += batch.length;
+					onProgress?.(reported, texts.length);
 				} catch (error) {
 					if (error instanceof TranslationAborted) {
 						cancelled = true;
@@ -2329,6 +3355,8 @@ export default class SettingsPageTranslator extends Plugin {
 		} finally {
 			this.running = false;
 			this.stopping = false;
+			// 翻译结果立即落盘：弹窗/选译里批量翻译后无需再点编辑框触发保存。
+			await this.cache.flush();
 		}
 
 		// 即使中途停止，也把已经写入缓存的条目回填到界面。
@@ -2564,6 +3592,8 @@ export default class SettingsPageTranslator extends Plugin {
 		}
 		const replaceEnabled = this.isEnabledHere();
 		const autoEnabled = this.isAutoEnabledHere();
+		// 关闭替换翻译时先恢复已写入的译文（包括弹窗/菜单），再按开关决定是否继续联网补译。
+		if (!replaceEnabled) this.restoreDisabledRoots();
 		// 替换与自动翻译都关闭时，只有手动「翻译」/「选译」才会继续。
 		if (!replaceEnabled && !autoEnabled && !manual) return;
 		// 接口鉴权失败后暂停自动翻译，避免用无效 Key 反复请求；手动翻译会解除暂停。
@@ -2587,8 +3617,10 @@ export default class SettingsPageTranslator extends Plugin {
 		let changed = false;
 		// 先把命中忽略列表的已译文恢复为原文，再决定哪些需要翻译。
 		changed = this.revertSkipped(root) || changed;
-		// 用户创建的项目名恢复原文，并跳过后续翻译。
-		changed = this.revertUserContent(root) || changed;
+		// 快捷键组合与按键提示保持原文。
+		changed = this.revertHotkeyText(root) || changed;
+		// 被设为「不翻译」的控件恢复原文（例如规则来自上次会话或刚添加）。
+		changed = this.revertDisabledControls(root) || changed;
 		// 强制重新翻译：先把页面恢复成原文，再跳过缓存重新请求。
 		if (force) {
 			this.restoreTranslatedText(root);
@@ -2597,14 +3629,29 @@ export default class SettingsPageTranslator extends Plugin {
 		const context = this.currentTranslationContext();
 		const contextHint = this.currentContextHint();
 		const ownerId = this.getContextPluginId(root) ?? undefined;
-		const { textJobs, optionJobs } = this.collectTextJobs(root, lang, "auto");
+		const { textJobs, optionJobs, paletteJobs } = this.collectTextJobs(root, lang, "auto");
 
 		const pending = new Set<string>();
+		/** 动态模板请求：模板键 -> 当前共享该模板的原文（日期时间可能每秒不同）。 */
+		const dynamicOriginals = new Map<string, Set<string>>();
 		/** 自动扫描时跳过早已连续失败的条目，避免每次界面变化都重复失败请求。 */
 		const shouldRetry = (text: string): boolean => {
 			if (manual) return true;
 			const key = this.jobKey(text, lang);
 			return (this.failureCounts.get(key)?.count ?? 0) < 3;
+		};
+		const queueRequest = (requestKey: string, original: string): void => {
+			if (requestKey !== original) {
+				let originals = dynamicOriginals.get(requestKey);
+				if (!originals) {
+					originals = new Set();
+					dynamicOriginals.set(requestKey, originals);
+				}
+				originals.add(original);
+			}
+			if (this.inFlight.has(this.jobKey(requestKey, lang))) return;
+			if (!shouldRetry(requestKey)) return;
+			pending.add(requestKey);
 		};
 		textJobs.forEach((groups, original) => {
 			const cached = force ? undefined : this.cache.get(original, lang);
@@ -2613,14 +3660,28 @@ export default class SettingsPageTranslator extends Plugin {
 				if (applyCached && this.applyTextJobs(groups, cached)) changed = true;
 				return;
 			}
-			if (this.inFlight.has(this.jobKey(original, lang))) return;
-			if (!shouldRetry(original)) return;
-			pending.add(original);
+			// 日期/时间/数字等动态文本按稳定模板请求，当前值本地回填。
+			const dynamic = buildDynamicTemplate(original);
+			queueRequest(dynamic?.template ?? original, original);
 		});
 		optionJobs.forEach((targets, original) => {
 			const cached = force ? undefined : this.cache.get(original, lang);
 			if (cached) {
 				if (applyCached && this.applyOptions(targets, cached)) changed = true;
+				return;
+			}
+			if (this.inFlight.has(this.jobKey(original, lang))) return;
+			if (!shouldRetry(original)) return;
+			pending.add(original);
+		});
+		paletteJobs.forEach((targets, original) => {
+			const titleKey = targets[0]?.originalTitle;
+			const cached = force
+				? undefined
+				: this.cache.get(original, lang) ??
+					(titleKey && titleKey !== original ? this.cache.get(titleKey, lang) : undefined);
+			if (cached) {
+				if (applyCached && this.applyPaletteTargets(targets, cached)) changed = true;
 				return;
 			}
 			if (this.inFlight.has(this.jobKey(original, lang))) return;
@@ -2654,7 +3715,9 @@ export default class SettingsPageTranslator extends Plugin {
 				}
 				batch.forEach((text) => this.inFlight.add(this.jobKey(text, lang)));
 				// 在悬浮球上显示当前批次的原文，便于判断正在翻译哪一段。
-				this.setFabStatus("running", completed, total, undefined, batch[0]);
+				const dynamicBatch = dynamicOriginals.get(batch[0]);
+				const preview = dynamicBatch ? Array.from(dynamicBatch)[0] : batch[0];
+				this.setFabStatus("running", completed, total, undefined, preview);
 				try {
 					const { translations, provider } = await this.withCancel(
 						translateTexts(
@@ -2671,15 +3734,40 @@ export default class SettingsPageTranslator extends Plugin {
 					);
 					// 请求期间可能已切换目标语言：缓存按原语言写入，但不再回填到当前界面。
 					const stillCurrent = this.getTargetLang() === lang;
-					batch.forEach((original, index) => {
-						const translated = translations[index] || original;
+					batch.forEach((requestKey, index) => {
+						const translated = translations[index] || requestKey;
+						const linkedOriginals = dynamicOriginals.get(requestKey);
+						if (linkedOriginals) {
+							// 动态模板译文同样立即写入缓存；之后日期时间变化直接用模板回填。
+							if (!keepsDynamicPlaceholders(requestKey, translated)) {
+								console.warn(
+									"[settings-page-translator] 动态文本译文缺少占位符，未写入模板缓存",
+									requestKey,
+									translated
+								);
+								return;
+							}
+							this.cache.setTemplate(requestKey, lang, translated, ownerId);
+							if (!stillCurrent) return;
+							for (const original of linkedOriginals) {
+								const dynamic = buildDynamicTemplate(original);
+								if (!dynamic) continue;
+								const filled = applyDynamicTemplate(translated, dynamic.values);
+								if (filled && this.applyTextJobs(textJobs.get(original), filled)) changed = true;
+							}
+							return;
+						}
 						// 原文与译文相同的条目也写入缓存，避免每次渲染都重复请求。
-						this.cache.set(original, lang, translated, ownerId);
+						this.cache.set(requestKey, lang, translated, ownerId);
 						if (!stillCurrent) return;
 
-						if (this.applyTextJobs(textJobs.get(original), translated)) changed = true;
-						const optTargets = optionJobs.get(original);
+						if (this.applyTextJobs(textJobs.get(requestKey), translated)) changed = true;
+						const optTargets = optionJobs.get(requestKey);
 						if (optTargets && this.applyOptions(optTargets, translated)) changed = true;
+						const paletteTargets = paletteJobs.get(requestKey);
+						if (paletteTargets && this.applyPaletteTargets(paletteTargets, translated)) {
+							changed = true;
+						}
 					});
 					this.clearFailure(batch, lang);
 					this.resetCooldown();
@@ -2739,6 +3827,7 @@ export default class SettingsPageTranslator extends Plugin {
 
 		// 本轮译文先落盘，避免防抖窗口内退出应用导致最后一批丢失。
 		await this.cache.flush();
+		this.refreshControlPicker?.();
 		// 翻译期间界面可能新增了文本节点，再扫一遍以命中刚写入的缓存；
 		// 只有本轮确实改写了界面才补扫，避免无变化时反复空转。
 		if (!cancelled && changed) this.scheduleScan();

@@ -1,18 +1,22 @@
 import { App, Modal, Notice, PluginSettingTab, SearchComponent, Setting, ToggleComponent, setIcon } from "obsidian";
 import type SettingsPageTranslator from "./main";
 import { CACHE_MAX_ENTRIES, CACHE_TTL_DAYS } from "./cache";
+import { normalizeControlRules } from "./controls";
 import { FREE_PROVIDER_IDS, translateTexts } from "./translator";
+import { DEEPL_API_KEY_SECRET, LIBRE_API_KEY_SECRET } from "./secrets";
 
 /* ---------- 类型 ---------- */
 
 export type FabSize = "small" | "medium" | "large";
-export type BuiltinStyleId = "accent" | "glass" | "outline";
+export type FabPreset = "accent" | "glass" | "ink" | "custom";
+export type FabShape = "circle" | "pill" | "squircle";
+/** 轻点悬浮球执行的动作。 */
+export type FabTapAction = "review" | "translate" | "toggle-plugin" | "retranslate";
 
 export interface ApiEntry {
 	id: string;
 	name: string;
 	baseUrl: string;
-	apiKey: string;
 	model: string;
 	extraPrompt: string;
 }
@@ -24,8 +28,8 @@ export interface PluginProfile {
 	autoTranslate?: boolean;
 	/** 仅对当前插件生效的忽略原文。 */
 	skip: string[];
-	/** 仅对当前插件生效的额外排除正则（在全局规则之外叠加）。 */
-	excludePatterns?: string[];
+	/** 仅对当前插件生效的「不翻译控件」规则（如 setting:enable sync）。 */
+	disabledControls?: string[];
 }
 
 export interface PluginSettings {
@@ -34,49 +38,35 @@ export interface PluginSettings {
 	/** 自动翻译：发现未翻译文本时自动调用接口；平时可关闭，需要时再打开。 */
 	autoTranslate: boolean;
 	showInModalButton: boolean;
+	/** 轻点悬浮球执行的动作；长按始终打开功能菜单。 */
+	fabTapAction: FabTapAction;
 	fabSize: FabSize;
 	fabOpacity: number;
-	/** 悬浮球图标：文字或 emoji，留空使用「译」。 */
-	fabIcon: string;
-	/** 悬浮球背景图片地址；设置后替代文字图标。 */
-	fabImage: string;
-	/** 悬浮球主色（CSS 颜色值）；留空使用主题强调色渐变。 */
+	/** 悬浮球预设外观：强调色 / 毛玻璃 / 墨色 / 自定义。 */
+	fabPreset: FabPreset;
+	/** 自定义预设下的主色（#rrggbb），文字颜色按亮度自动取黑或白。 */
 	fabColor: string;
-	/** 外观完全交给 Style Settings，插件不再写入内联样式。 */
-	fabUseStyleSettings: boolean;
+	/** 悬浮球形状：圆形 / 胶囊 / 圆角方形。 */
+	fabShape: FabShape;
 	activeApiId: string | null;
 	apis: ApiEntry[];
-	activeStyleId: BuiltinStyleId;
 	pluginProfiles: Record<string, PluginProfile>;
-	/** 正则排除规则：命中后不显示在选译清单，也不自动翻译。 */
-	excludePatterns: string[];
-	/** 用户自己命名的区域选择器，这些内容不翻译。 */
-	userContentSelectors: string[];
 	/** 用户标记为「不翻译」的原文，保存到插件数据，更新插件后也不会丢失。 */
 	ignoredStrings: string[];
+	/** 在非插件设置页里通过「选择控件」标记为不翻译的控件规则。 */
+	disabledControls: string[];
+	/** 保护用户创建的内容：模板名、预设名、选项名、标签等保持原文。 */
+	protectUserContent: boolean;
+	/** 用户内容区域选择器；命中的文字不进入翻译。 */
+	userContentSelectors: string[];
 	/** 译文目标语言；缓存按语言分别保存。 */
 	targetLang: string;
-	/** 术语表：每行「原文=译文」，用于固定插件名或专业术语。 */
-	glossary: string;
-	/** 自定义接口未填写 API Key 时也尝试调用（适合局域网/自建服务）。 */
-	allowKeylessApi: boolean;
+	/** 接口卡片展开状态（接口 id → 是否展开）；未记录时仅当前启用的接口默认展开。 */
+	apiCardExpanded: Record<string, boolean>;
 	/** LibreTranslate 服务器地址；公共实例可替换为自建地址。 */
 	libreEndpoint: string;
-	/** LibreTranslate 访问限制需要时填写。 */
-	libreApiKey: string;
-	/** DeepL Free 的 API Key。 */
-	deeplApiKey: string;
 	/** 是否已经看过首次使用说明。 */
 	guideSeen: boolean;
-	/** 已合并过的内置排除规则版本，用于升级时只补充一次。 */
-	excludeRulesVersion?: number;
-	/** 兼容迁移：旧字段已移入 apis，保留仅为向后加载 */
-	baseUrl?: string;
-	apiKey?: string;
-	model?: string;
-	extraPrompt?: string;
-	/** 兼容迁移：旧版 fabStyles 数组已废弃 */
-	fabStyles?: unknown;
 }
 
 /* ---------- 预设常量 ---------- */
@@ -92,188 +82,219 @@ export const TARGET_LANGUAGES = [
 	"한국어",
 ];
 
-/** 内置悬浮球样式（id 直接映射 styles.css 里的 st-fab--xxx class） */
-export const BUILTIN_STYLES: { id: BuiltinStyleId; label: string }[] = [
-	{ id: "accent", label: "强调色渐变（默认）" },
-	{ id: "glass", label: "毛玻璃" },
-	{ id: "outline", label: "描边" },
+/** 悬浮球预设外观（id 直接映射 styles.css 里的 st-fab--xxx class） */
+export const FAB_PRESETS: { id: FabPreset; label: string; desc: string }[] = [
+	{ id: "accent", label: "强调色", desc: "跟随主题色" },
+	{ id: "glass", label: "毛玻璃", desc: "浅底模糊" },
+	{ id: "ink", label: "墨色", desc: "深底白字" },
+	{ id: "custom", label: "自定义", desc: "自选主色" },
 ];
 
-/** 悬浮球尺寸档位，label 附带具体像素值（移动端会自动放大） */
+/** 自定义主色的快捷色板。 */
+export const FAB_COLORS: { value: string; label: string }[] = [
+	{ value: "#4f46e5", label: "靛蓝" },
+	{ value: "#2563eb", label: "蓝色" },
+	{ value: "#0d9488", label: "青绿" },
+	{ value: "#16a34a", label: "绿色" },
+	{ value: "#d97706", label: "琥珀" },
+	{ value: "#e11d48", label: "玫红" },
+	{ value: "#7c3aed", label: "紫罗兰" },
+	{ value: "#334155", label: "石墨" },
+];
+
+export const DEFAULT_FAB_COLOR = FAB_COLORS[0].value;
+
+/** 按背景色亮度选择对比文字色，浅色底用深字，深色底用白字。 */
+export function fabContrastColor(hex: string): string {
+	const match = /^#([0-9a-f]{6})$/i.exec(hex.trim());
+	if (!match) return "#ffffff";
+	const value = parseInt(match[1], 16);
+	const r = (value >> 16) & 255;
+	const g = (value >> 8) & 255;
+	const b = value & 255;
+	const luminance = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+	return luminance > 0.68 ? "#111827" : "#ffffff";
+}
+
+/** 悬浮球形态：圆形最省空间，胶囊更易点按，圆角方形兼顾两者。 */
+export const FAB_SHAPES: { id: FabShape; label: string }[] = [
+	{ id: "circle", label: "圆形" },
+	{ id: "pill", label: "胶囊" },
+	{ id: "squircle", label: "圆角" },
+];
+
+/** 默认保护的用户内容区域：常见用户命名列表项、模板/预设/文件/标签等。 */
+export const DEFAULT_USER_CONTENT_SELECTORS = [
+	".choiceListItemName",
+	"[data-choice-id]",
+	"[data-user-content]",
+	"[data-user-defined]",
+	".user-content",
+	".user-defined",
+	".custom-item-name",
+	".template-name",
+	".preset-name",
+	".tag",
+	".nav-file-title",
+	".nav-folder-title",
+	"[data-path]",
+	"[data-tag]",
+];
+
+/** 悬浮球尺寸档位（移动端会自动放大触控面积） */
 export const FAB_SIZES: { id: FabSize; label: string }[] = [
-	{ id: "small", label: "小（42px）" },
-	{ id: "medium", label: "中（52px）" },
-	{ id: "large", label: "大（62px）" },
+	{ id: "small", label: "小" },
+	{ id: "medium", label: "中" },
+	{ id: "large", label: "大" },
+];
+
+/** 轻点悬浮球可执行的动作。 */
+export const FAB_TAP_ACTIONS: { id: FabTapAction; label: string }[] = [
+	{ id: "review", label: "打开选译（默认）" },
+	{ id: "translate", label: "翻译当前页面" },
+	{ id: "retranslate", label: "忽略缓存重新翻译当前页面" },
+	{ id: "toggle-plugin", label: "开启/关闭当前插件翻译" },
 ];
 
 export const API_PRESETS: Array<Omit<ApiEntry, "id">> = [
 	{
 		name: "OpenAI",
 		baseUrl: "https://api.openai.com/v1",
-		apiKey: "",
 		model: "gpt-4o-mini",
 		extraPrompt: "",
 	},
 	{
 		name: "DeepSeek",
 		baseUrl: "https://api.deepseek.com/v1",
-		apiKey: "",
 		model: "deepseek-chat",
 		extraPrompt: "",
 	},
 	{
 		name: "阿里云 DashScope（通义）",
 		baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1",
-		apiKey: "",
 		model: "qwen-plus",
 		extraPrompt: "",
 	},
 	{
 		name: "百度千帆",
 		baseUrl: "https://qianfan.baidubce.com/v2",
-		apiKey: "",
 		model: "ernie-speed-8k",
 		extraPrompt: "",
 	},
 	{
 		name: "月之暗面 Kimi",
 		baseUrl: "https://api.moonshot.cn/v1",
-		apiKey: "",
 		model: "moonshot-v1-8k",
 		extraPrompt: "",
 	},
 	{
 		name: "本地 Ollama",
 		baseUrl: "http://localhost:11434/v1",
-		apiKey: "",
 		model: "llama3.1",
 		extraPrompt: "",
 	},
 	{
 		name: "Gemini（免费额度）",
 		baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
-		apiKey: "",
 		model: "gemini-2.5-flash",
 		extraPrompt: "",
 	},
 	{
 		name: "Groq（免费额度）",
 		baseUrl: "https://api.groq.com/openai/v1",
-		apiKey: "",
 		model: "llama-3.3-70b-versatile",
 		extraPrompt: "",
 	},
 	{
 		name: "OpenRouter（免费模型）",
 		baseUrl: "https://openrouter.ai/api/v1",
-		apiKey: "",
 		model: "meta-llama/llama-3.3-70b-instruct:free",
 		extraPrompt: "",
 	},
 	{
 		name: "硅基流动（免费模型）",
 		baseUrl: "https://api.siliconflow.cn/v1",
-		apiKey: "",
 		model: "Qwen/Qwen2.5-7B-Instruct",
 		extraPrompt: "",
 	},
-];
-
-/** 1.7.0 起新增的专业名词排除规则，用于升级时一次性补入。 */
-export const ADDITIONAL_EXCLUDE_PATTERNS = [
-	"^(?:GPT(?:-\\d[\\w.]*)?|ChatGPT|Claude(?:\\s+\\d[\\w.]*)?|Gemini(?:\\s+\\d[\\w.]*)?|Llama(?:\\s*\\d[\\w.]*)?|DeepSeek[\\w.-]*|Qwen[\\w.-]*|Mistral[\\w.-]*|Grok[\\w.-]*|Ollama|OpenAI|Anthropic|Hugging\\s?Face|Whisper|Midjourney|Stable\\s+Diffusion|DALL[·-]?E|Perplexity|Copilot|Sora)$",
-	"^[\\w-]+\\.(?:md|markdown|canvas|json|jsonl|ya?ml|toml|txt|csv|tsv|pdf|png|jpe?g|gif|svg|webp|avif|mp3|mp4|mov|wav|zip|7z|tar|gz|js|mjs|cjs|ts|tsx|jsx|css|scss|html?|xml|base|excalidraw)$",
-	"^\\.[a-z][a-z0-9]{0,9}$",
-	"^(?:API|SDK|URL|URI|HTTP|HTTPS|JSON|YAML|CSS|HTML|SVG|PDF|CSV|PNG|JPG|CLI|UI|UX|AI|LLM|RAG|MCP)$",
-	"^(?:text|application|image|audio|video|font)/[\\w.+-]+$",
-	"^\\{[^}]+\\}$",
-	"^\\{\\{[\\s\\S]*\\}\\}$",
-	"^(?:%[sd]|\\$\\{[^}]+\\})$",
-	"^(?:Ctrl|Alt|Shift|Cmd|Meta|Option)(?:\\s*\\+\\s*(?:Ctrl|Alt|Shift|Cmd|Meta|Option|[A-Z0-9]))+$",
-	"^(?:https?://\\S+|\\S+@\\S+\\.\\S+)$",
-];
-
-/** 默认不翻译的用户内容区域：用户创建的名称应保持原文。 */
-export const DEFAULT_USER_CONTENT_SELECTORS = [
-	".choiceListItemName",
-	"[data-choice-id]",
-];
-
-/** 默认排除版本号、作者/版本标记、专业名词等元数据。 */
-export const DEFAULT_EXCLUDE_PATTERNS = [
-	"^v?\\d+(?:\\.\\d+){1,3}(?:[-+][\\w.-]+)?$",
-	"^(?:version|ver\\.?|版本(?:号)?)\\s*[:：]?\\s*v?\\d+(?:\\.\\d+){1,3}(?:[-+][\\w.-]+)?$",
-	"^(?:作者|author|by|written\\s+by|developed\\s+by)\\s*[:：]\\s*\\S.*$",
-	"^v?\\d+(?:\\.\\d+){1,3}(?:[-+][\\w.-]+)?\\s*[，,·|;；]\\s*(?:作者|author|by)\\s*[:：]\\s*\\S.*$",
-	"^v?\\d+(?:\\.\\d+){1,3}\\s+(?:by|作者)\\s+\\S.*$",
-	...ADDITIONAL_EXCLUDE_PATTERNS,
 ];
 
 export const DEFAULT_SETTINGS: PluginSettings = {
 	enabled: true,
 	autoTranslate: false,
 	showInModalButton: true,
+	fabTapAction: "review",
 	fabSize: "medium",
 	fabOpacity: 1,
-	fabIcon: "",
-	fabImage: "",
-	fabColor: "",
-	fabUseStyleSettings: false,
+	fabPreset: "accent",
+	fabColor: DEFAULT_FAB_COLOR,
+	fabShape: "circle",
 	activeApiId: null,
 	apis: [],
-	activeStyleId: "accent",
 	pluginProfiles: {},
-	excludePatterns: [...DEFAULT_EXCLUDE_PATTERNS],
-	userContentSelectors: [...DEFAULT_USER_CONTENT_SELECTORS],
 	ignoredStrings: [],
+	disabledControls: [],
+	protectUserContent: true,
+	userContentSelectors: [...DEFAULT_USER_CONTENT_SELECTORS],
 	targetLang: "简体中文",
-	glossary: "",
-	allowKeylessApi: false,
+	apiCardExpanded: {},
 	libreEndpoint: "https://translate.terraprint.co",
-	libreApiKey: "",
-	deeplApiKey: "",
 	guideSeen: false,
 };
 
 export function normalizeSettings(raw: unknown): PluginSettings {
-	const s = { ...DEFAULT_SETTINGS, ...(raw as Record<string, unknown>) } as PluginSettings;
-	if (!Array.isArray(s.apis)) s.apis = [];
-	if (s.apis.length === 0 && s.baseUrl) {
-		s.apis.push({
-			id: uid(),
-			name: "默认接口",
-			baseUrl: (s.baseUrl as string) || "",
-			apiKey: (s.apiKey as string) || "",
-			model: (s.model as string) || "",
-			extraPrompt: (s.extraPrompt as string) || "",
-		});
+	const source = (raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {}) as Record<string, unknown>;
+	const s: PluginSettings = {
+		...DEFAULT_SETTINGS,
+		apis: [],
+		pluginProfiles: {},
+		ignoredStrings: [],
+		disabledControls: [],
+		protectUserContent: true,
+		userContentSelectors: [...DEFAULT_USER_CONTENT_SELECTORS],
+		apiCardExpanded: {},
+	};
+	// 只接受当前设置字段：未知字段直接丢弃，不再写回 data.json。
+	for (const key of Object.keys(DEFAULT_SETTINGS) as Array<keyof PluginSettings>) {
+		if (key in source) (s as unknown as Record<string, unknown>)[key] = source[key];
 	}
+	if (!Array.isArray(s.apis)) s.apis = [];
+	s.apis = s.apis
+		.filter((api): api is ApiEntry => !!api && typeof api === "object")
+		.map((api) => ({
+			id: typeof api.id === "string" && api.id ? api.id : uid(),
+			name: typeof api.name === "string" && api.name ? api.name : "未命名接口",
+			baseUrl: typeof api.baseUrl === "string" ? api.baseUrl : "",
+			model: typeof api.model === "string" ? api.model : "",
+			extraPrompt: typeof api.extraPrompt === "string" ? api.extraPrompt : "",
+		}));
 	// 允许所有接口都处于关闭状态，此时使用自动回退；仅清除已失效的接口 ID。
+	// 内置免费接口（MyMemory / LibreTranslate / DeepL）不是自定义 apis 条目，必须一并保留。
+	const builtinFreeIds: string[] = Object.values(FREE_PROVIDER_IDS);
 	if (
 		s.activeApiId &&
-		s.activeApiId !== FREE_PROVIDER_IDS.mymemory &&
+		!builtinFreeIds.includes(s.activeApiId) &&
 		!s.apis.some((api) => api.id === s.activeApiId)
 	) {
 		s.activeApiId = null;
 	}
+
+	// 接口卡片展开状态：只保留布尔值，非法数据回退为空对象。
+	if (
+		!s.apiCardExpanded ||
+		typeof s.apiCardExpanded !== "object" ||
+		Array.isArray(s.apiCardExpanded)
+	) {
+		s.apiCardExpanded = {};
+	} else {
+		const expanded: Record<string, boolean> = {};
+		for (const [id, value] of Object.entries(s.apiCardExpanded)) {
+			if (id && typeof value === "boolean") expanded[id] = value;
+		}
+		s.apiCardExpanded = expanded;
+	}
 	if (!s.pluginProfiles || typeof s.pluginProfiles !== "object" || Array.isArray(s.pluginProfiles)) {
 		s.pluginProfiles = {};
-	}
-	if (!Array.isArray(s.excludePatterns)) {
-		s.excludePatterns = [...DEFAULT_EXCLUDE_PATTERNS];
-	} else {
-		s.excludePatterns = s.excludePatterns
-			.filter((x): x is string => typeof x === "string")
-			.map((x) => x.trim())
-			.filter(Boolean);
-	}
-	if (!Array.isArray(s.userContentSelectors)) {
-		s.userContentSelectors = [...DEFAULT_USER_CONTENT_SELECTORS];
-	} else {
-		s.userContentSelectors = s.userContentSelectors
-			.filter((x): x is string => typeof x === "string")
-			.map((x) => x.trim())
-			.filter(Boolean);
 	}
 	if (!Array.isArray(s.ignoredStrings)) {
 		s.ignoredStrings = [];
@@ -282,6 +303,24 @@ export function normalizeSettings(raw: unknown): PluginSettings {
 			.filter((x): x is string => typeof x === "string")
 			.map((x) => x.trim())
 			.filter(Boolean);
+	}
+	if (!Array.isArray(s.disabledControls)) {
+		s.disabledControls = [];
+	} else {
+		s.disabledControls = normalizeControlRules(s.disabledControls);
+	}
+	if (typeof s.protectUserContent !== "boolean") s.protectUserContent = true;
+	if (!Array.isArray(s.userContentSelectors)) {
+		s.userContentSelectors = [...DEFAULT_USER_CONTENT_SELECTORS];
+	} else {
+		s.userContentSelectors = Array.from(
+			new Set(
+				s.userContentSelectors
+					.filter((x): x is string => typeof x === "string")
+					.map((x) => x.trim())
+					.filter(Boolean)
+			)
+		);
 	}
 	for (const [id, profile] of Object.entries(s.pluginProfiles)) {
 		const clean: PluginProfile = {
@@ -293,52 +332,41 @@ export function normalizeSettings(raw: unknown): PluginSettings {
 					.map((x) => x.trim())
 					.filter(Boolean)
 				: [],
-			excludePatterns: Array.isArray(profile?.excludePatterns)
-				? profile.excludePatterns
-					.filter((x): x is string => typeof x === "string")
-					.map((x) => x.trim())
-					.filter(Boolean)
-				: [],
+			disabledControls: normalizeControlRules(profile?.disabledControls),
 		};
 		// 全部为空时删除该条，避免设置里残留空配置。
 		if (
 			clean.enabled === undefined &&
 			clean.autoTranslate === undefined &&
 			clean.skip.length === 0 &&
-			(clean.excludePatterns?.length ?? 0) === 0
+			(clean.disabledControls?.length ?? 0) === 0
 		) {
 			delete s.pluginProfiles[id];
 			continue;
 		}
 		s.pluginProfiles[id] = clean;
 	}
-	// 旧版 fabStyles 数组已废弃
-	if (!s.activeStyleId || !BUILTIN_STYLES.some((b) => b.id === s.activeStyleId)) {
-		s.activeStyleId = "accent";
+	if (!s.fabPreset || !FAB_PRESETS.some((preset) => preset.id === s.fabPreset)) {
+		s.fabPreset = "accent";
+	}
+	if (!s.fabShape || !FAB_SHAPES.some((shape) => shape.id === s.fabShape)) {
+		s.fabShape = "circle";
+	}
+	if (typeof s.fabColor !== "string" || !/^#[0-9a-f]{6}$/i.test(s.fabColor.trim())) {
+		s.fabColor = DEFAULT_FAB_COLOR;
+	} else {
+		s.fabColor = s.fabColor.trim().toLowerCase();
 	}
 	const targetLang = typeof s.targetLang === "string" ? s.targetLang.trim() : "";
 	s.targetLang = targetLang && targetLang.length <= 40 ? targetLang : "简体中文";
-	if (typeof s.glossary !== "string") s.glossary = "";
-	if (typeof s.fabIcon !== "string") s.fabIcon = "";
-	if (typeof s.fabImage !== "string") s.fabImage = "";
-	if (typeof s.fabColor !== "string") s.fabColor = "";
-	if (typeof s.fabUseStyleSettings !== "boolean") s.fabUseStyleSettings = false;
-	if (typeof s.allowKeylessApi !== "boolean") s.allowKeylessApi = false;
+	if (!FAB_TAP_ACTIONS.some((a) => a.id === s.fabTapAction)) s.fabTapAction = "review";
+	if (typeof s.fabOpacity !== "number" || !Number.isFinite(s.fabOpacity)) s.fabOpacity = 1;
+	s.fabOpacity = Math.min(1, Math.max(0.3, s.fabOpacity));
+	if (!s.fabSize || !FAB_SIZES.some((size) => size.id === s.fabSize)) s.fabSize = "medium";
 	if (typeof s.libreEndpoint !== "string") s.libreEndpoint = DEFAULT_SETTINGS.libreEndpoint;
-	if (typeof s.libreApiKey !== "string") s.libreApiKey = "";
-	if (typeof s.deeplApiKey !== "string") s.deeplApiKey = "";
 	s.libreEndpoint = s.libreEndpoint.trim() || DEFAULT_SETTINGS.libreEndpoint;
-	s.libreApiKey = s.libreApiKey.trim();
-	s.deeplApiKey = s.deeplApiKey.trim();
 	if (typeof s.autoTranslate !== "boolean") s.autoTranslate = false;
 	if (typeof s.guideSeen !== "boolean") s.guideSeen = false;
-	delete (s as { baseUrl?: string }).baseUrl;
-	delete (s as { apiKey?: string }).apiKey;
-	delete (s as { model?: string }).model;
-	delete (s as { extraPrompt?: string }).extraPrompt;
-	delete (s as { fabStyles?: unknown }).fabStyles;
-	// 2.11.0 起移除 Google 免费通道，清理旧设置字段。
-	delete (s as { enableGoogleFree?: boolean }).enableGoogleFree;
 	return s;
 }
 
@@ -347,7 +375,6 @@ export function newApiEntry(): ApiEntry {
 		id: uid(),
 		name: "未命名接口",
 		baseUrl: "",
-		apiKey: "",
 		model: "",
 		extraPrompt: "",
 	};
@@ -448,7 +475,7 @@ export class SettingsTranslatorSettingTab extends PluginSettingTab {
 			return card;
 		};
 
-		const service = createSection("翻译服务", "接口、目标语言与术语", "languages");
+		const service = createSection("翻译接口与语言", "当前接口与目标语言", "languages");
 		new Setting(service)
 			.setName("当前接口")
 			.setDesc(this.plugin.getActiveServiceLabel())
@@ -480,38 +507,15 @@ export class SettingsTranslatorSettingTab extends PluginSettingTab {
 			});
 		});
 
-		const glossarySetting = new Setting(service)
-			.setName("术语表")
-			.setDesc("每行一条「原文=译文」，固定专有名词的译法。");
-		glossarySetting.addTextArea((text) => {
-			text.setValue(settings.glossary)
-				.setPlaceholder("Dataview=数据视图\nTemplater=模板")
-				.onChange((value) => {
-					settings.glossary = value;
-				});
-			text.inputEl.rows = 4;
-			text.inputEl.addEventListener("blur", () => void this.plugin.saveSettings());
-		});
-
-		new Setting(service)
-			.setName("无 Key 调用自定义接口")
-			.setDesc("适用于局域网或自建服务；失败仍回退免费通道。")
-			.addToggle((toggle) =>
-				toggle.setValue(settings.allowKeylessApi).onChange(async (value) => {
-					settings.allowKeylessApi = value;
-					await this.plugin.saveSettings();
-				})
-			);
-
 		const profileCount = Object.keys(settings.pluginProfiles).length;
 		const disabledCount = Object.values(settings.pluginProfiles)
 			.filter((profile) => profile.enabled === false).length;
 		const profileSummary = profileCount === 0
 			? "尚未设置，所有插件跟随全局开关。"
-			: `已为 ${profileCount} 个插件设置独立规则（停用 ${disabledCount} 个），优先于全局设置。`;
-		const profiles = createSection("按插件独立规则", "为单个插件覆盖全局设置", "sliders-horizontal");
-		const profileRow = new Setting(profiles)
-			.setName("插件独立规则")
+			: `已为 ${profileCount} 个插件覆盖设置（停用 ${disabledCount} 个），优先于全局设置。`;
+		const rules = createSection("翻译规则", "按插件覆盖设置，逐条保留原文", "filter");
+		const profileRow = new Setting(rules)
+			.setName("插件级规则")
 			.setDesc(profileSummary)
 			.addButton((btn) =>
 				btn.setButtonText("管理插件规则").onClick(
@@ -527,55 +531,6 @@ export class SettingsTranslatorSettingTab extends PluginSettingTab {
 				})
 			);
 		}
-
-		const behavior = createSection("悬浮球与入口", "显示开关与外观", "mouse-pointer-2");
-		new Setting(behavior)
-			.setName("显示悬浮球")
-			.setDesc("轻点选译，长按更多操作；拖动可移动位置。")
-			.addToggle((toggle) =>
-				toggle.setValue(settings.showInModalButton).onChange(async (value) => {
-					settings.showInModalButton = value;
-					await this.plugin.saveSettings();
-					this.plugin.updateFab();
-				})
-			);
-
-		const styleLabel = BUILTIN_STYLES.find((s) => s.id === settings.activeStyleId)?.label ?? "强调色渐变";
-		const sizeLabel = FAB_SIZES.find((s) => s.id === settings.fabSize)?.label ?? "中";
-		const sourceLabel = settings.fabUseStyleSettings ? "Style Settings" : `${styleLabel} · ${sizeLabel}`;
-		new Setting(behavior)
-			.setName("悬浮球外观")
-			.setDesc(`${sourceLabel} · 不透明度 ${Math.round(settings.fabOpacity * 100)}%`)
-			.addButton((btn) =>
-				btn.setButtonText("调整外观").onClick(
-					() => new FabAppearanceModal(this.app, this.plugin, () => this.refreshPreservingScroll()).open()
-				)
-			);
-
-		const rules = createSection("识别规则", "决定哪些内容不翻译", "filter");
-		new Setting(rules)
-			.setName("用户内容选择器")
-			.setDesc("这些区域内的文字视为用户创建的名称，不翻译；每行一个 CSS 选择器。")
-			.addTextArea((text) => {
-				text.setValue(settings.userContentSelectors.join("\n"))
-					.setPlaceholder(DEFAULT_USER_CONTENT_SELECTORS.join("\n"))
-					.onChange((value) => {
-						settings.userContentSelectors = value
-							.split(/\r?\n/)
-							.map((line) => line.trim())
-							.filter(Boolean);
-					});
-				text.inputEl.rows = 3;
-				text.inputEl.addEventListener("blur", () => void this.plugin.saveSettings());
-			});
-		new Setting(rules)
-			.setName("排除规则")
-			.setDesc(`共 ${settings.excludePatterns.length} 条正则，命中不翻译；可与插件专属规则叠加。`)
-			.addButton((btn) =>
-				btn.setButtonText("编辑规则").onClick(
-					() => new ExcludePatternsModal(this.app, this.plugin, () => this.refreshPreservingScroll()).open()
-				)
-			);
 		new Setting(rules)
 			.setName("不翻译名单")
 			.setDesc(`共 ${this.plugin.getGlobalSkips().length} 条原文保持原样。`)
@@ -584,20 +539,74 @@ export class SettingsTranslatorSettingTab extends PluginSettingTab {
 					() => new SkipListModal(this.app, this.plugin, () => this.refreshPreservingScroll()).open()
 				)
 			);
-
-		const data = createSection("缓存与数据", "译文、规则与备份", "database");
-		new Setting(data)
-			.setName("译文缓存")
-			.setDesc(`共 ${this.plugin.cache.count()} 条，可搜索并修正。`)
-			.addButton((btn) =>
-				btn.setButtonText("编辑译文").onClick(() => new TranslationCacheModal(this.app, this.plugin).open())
+		new Setting(rules)
+			.setName("用户创建的内容")
+			.setDesc(
+				settings.protectUserContent
+					? `模板名、预设名、选项名、标签等用户命名的文字保持原文；当前保护 ${settings.userContentSelectors.length} 类区域。`
+					: "已关闭：用户命名的文字也可能被翻译。"
 			)
-			.addButton((btn) =>
-				btn.setButtonText("清空").setWarning().onClick(async () => {
-					await this.plugin.cache.clear();
-					new Notice("翻译缓存已清空");
+			.addToggle((toggle) =>
+				toggle.setValue(settings.protectUserContent).onChange(async (value) => {
+					settings.protectUserContent = value;
+					this.plugin.applyUserContentSettings();
+					await this.plugin.saveSettings();
 					this.refreshPreservingScroll();
 				})
+			)
+			.addButton((btn) =>
+				btn.setButtonText("编辑范围").onClick(
+					() => new UserContentModal(this.app, this.plugin, () => this.refreshPreservingScroll()).open()
+				)
+			);
+
+		const behavior = createSection("悬浮球与快捷入口", "显示、点击动作与外观", "mouse-pointer-2");
+		new Setting(behavior)
+			.setName("显示悬浮球")
+			.setDesc("轻点执行下方动作，长按更多操作；拖动可移动位置。")
+			.addToggle((toggle) =>
+				toggle.setValue(settings.showInModalButton).onChange(async (value) => {
+					settings.showInModalButton = value;
+					await this.plugin.saveSettings();
+					this.plugin.updateFab();
+				})
+			);
+
+		new Setting(behavior)
+			.setName("轻点悬浮球")
+			.setDesc("选择轻点悬浮球时执行的动作；长按始终打开功能菜单。")
+			.addDropdown((dropdown) => {
+				for (const action of FAB_TAP_ACTIONS) {
+					dropdown.addOption(action.id, action.label);
+				}
+				dropdown.setValue(settings.fabTapAction).onChange(async (value) => {
+					settings.fabTapAction = value as FabTapAction;
+					await this.plugin.saveSettings();
+				});
+			});
+
+		const presetLabel = FAB_PRESETS.find((preset) => preset.id === settings.fabPreset)?.label ?? "强调色";
+		const sizeLabel = FAB_SIZES.find((size) => size.id === settings.fabSize)?.label ?? "中";
+		new Setting(behavior)
+			.setName("悬浮球外观")
+			.setDesc(`${presetLabel} · ${sizeLabel} · 不透明度 ${Math.round(settings.fabOpacity * 100)}%`)
+			.addButton((btn) =>
+				btn.setButtonText("调整外观").onClick(
+					() => new FabAppearanceModal(this.app, this.plugin, () => this.refreshPreservingScroll()).open()
+				)
+			);
+
+		const data = createSection("缓存与备份", "译文缓存与配置备份", "database");
+		new Setting(data)
+			.setName("译文缓存")
+			.setDesc(`共 ${this.plugin.cache.count()} 条，按插件与语言分文件保存；可搜索修正、按语言或按插件清理。`)
+			.addButton((btn) =>
+				btn.setButtonText("管理缓存").onClick(
+					() =>
+						new TranslationCacheModal(this.app, this.plugin, () =>
+							this.refreshPreservingScroll()
+						).open()
+				)
 			);
 		new Setting(data)
 			.setName("备份与恢复")
@@ -631,11 +640,6 @@ export class SettingsTranslatorSettingTab extends PluginSettingTab {
    ============================================================ */
 
 class ApiManagerModal extends Modal {
-	/** 记住各接口卡片的折叠状态，新增预设或切换激活项后重绘时保持不变。 */
-	private readonly collapsedByApiId = new Map<string, boolean>();
-	/** 免费接口卡片的折叠状态。 */
-	private readonly collapsedFreeById = new Map<string, boolean>();
-
 	constructor(
 		app: App,
 		private readonly plugin: SettingsPageTranslator
@@ -653,6 +657,95 @@ class ApiManagerModal extends Modal {
 
 	onClose(): void {
 		this.contentEl.empty();
+	}
+
+	/** 卡片是否展开：沿用上次状态；从未记录时仅当前启用的接口默认展开。 */
+	private isExpanded(id: string, isActive: boolean): boolean {
+		const saved = this.plugin.settings.apiCardExpanded?.[id];
+		return typeof saved === "boolean" ? saved : isActive;
+	}
+
+	/** 展开状态属于界面偏好：只写数据文件，不触发页面重扫。 */
+	private rememberExpanded(id: string, expanded: boolean): void {
+		const map = this.plugin.settings.apiCardExpanded;
+		if (!map || map[id] === expanded) return;
+		map[id] = expanded;
+		void this.plugin.saveData(this.plugin.settings);
+	}
+
+	private cardClass(isActive: boolean, isCollapsed: boolean): string {
+		return ["st-api-card", isActive ? "is-active" : "", isCollapsed ? "is-collapsed" : ""]
+			.filter(Boolean)
+			.join(" ");
+	}
+
+	/** 生成卡片头部：折叠箭头、名称、激活徽标与右侧操作区。 */
+	private buildCardHeader(
+		card: HTMLElement,
+		options: {
+			id: string;
+			name: string;
+			isActive: boolean;
+			isCollapsed: boolean;
+			tag?: string;
+			tagClass?: string;
+		}
+	): { actions: HTMLElement; nameEl: HTMLElement; tagEl: HTMLElement | null } {
+		const { id, name, isActive, isCollapsed, tag, tagClass } = options;
+		const header = card.createDiv({
+			cls: "st-api-card-header",
+			attr: {
+				role: "button",
+				tabindex: "0",
+				"aria-expanded": isCollapsed ? "false" : "true",
+				"aria-label": `${name}（点击展开或收起）`,
+			},
+		});
+		const chevron = header.createSpan({ cls: "st-api-card-chevron" });
+		setIcon(chevron, "chevron-right");
+		const main = header.createDiv({ cls: "st-api-card-main" });
+		const titleRow = main.createDiv({ cls: "st-api-card-title-row" });
+		const nameEl = titleRow.createSpan({ cls: "st-api-card-name", text: name });
+		const tagEl = tag
+			? titleRow.createSpan({
+				cls: `st-api-tag${tagClass ? ` ${tagClass}` : ""}`,
+				text: tag,
+			})
+			: null;
+		if (isActive) titleRow.createSpan({ cls: "st-api-badge", text: "使用中" });
+
+		const toggleCollapse = () => {
+			const nowCollapsed = !card.classList.contains("is-collapsed");
+			this.rememberExpanded(id, !nowCollapsed);
+			card.classList.toggle("is-collapsed", nowCollapsed);
+			header.setAttribute("aria-expanded", nowCollapsed ? "false" : "true");
+		};
+		header.addEventListener("click", toggleCollapse);
+		header.addEventListener("keydown", (ev) => {
+			if (ev.target !== header) return;
+			if (ev.key !== "Enter" && ev.key !== " ") return;
+			ev.preventDefault();
+			toggleCollapse();
+		});
+
+		const actions = header.createDiv({ cls: "st-api-card-actions" });
+		return { actions, nameEl, tagEl };
+	}
+
+	/** 在卡片操作区放入启用开关，阻止点击事件冒泡到头部折叠逻辑。 */
+	private addCardToggle(
+		actions: HTMLElement,
+		isActive: boolean,
+		onChange: (value: boolean) => Promise<void>
+	): ToggleComponent {
+		const toggleHost = actions.createDiv({ cls: "st-api-card-toggle" });
+		const toggle = new ToggleComponent(toggleHost);
+		toggle.setValue(isActive).onChange(async (value) => {
+			await onChange(value);
+		});
+		toggleHost.addEventListener("click", (ev) => ev.stopPropagation());
+		toggleHost.addEventListener("pointerdown", (ev) => ev.stopPropagation());
+		return toggle;
 	}
 
 	/** 内置免费接口与自定义接口使用同一套启用逻辑，同时最多启用一个。 */
@@ -682,63 +775,33 @@ class ApiManagerModal extends Modal {
 		);
 		for (const provider of providers) {
 			const isActive = settings.activeApiId === provider.id;
-			const isCollapsed = this.collapsedFreeById.get(provider.id) ?? !isActive;
-			this.collapsedFreeById.set(provider.id, isCollapsed);
-			const card = list.createDiv({
-				cls: [
-					"st-api-card",
-					isActive ? "is-active" : "",
-					isCollapsed ? "is-collapsed" : "",
-				]
-					.filter(Boolean)
-					.join(" "),
-			});
+			const isCollapsed = !this.isExpanded(provider.id, isActive);
+			const card = list.createDiv({ cls: this.cardClass(isActive, isCollapsed) });
 			modalSkipContent(card);
-
-			const header = card.createDiv({
-				cls: "st-api-card-header",
-				attr: {
-					role: "button",
-					tabindex: "0",
-					"aria-expanded": isCollapsed ? "false" : "true",
-					"aria-label": `${provider.name}（点击展开或收起）`,
-				},
-			});
-			const chevron = header.createSpan({ cls: "st-api-card-chevron" });
-			setIcon(chevron, "chevron-right");
-			const main = header.createDiv({ cls: "st-api-card-main" });
-			main.createDiv({ cls: "st-api-card-title-row" })
-				.createSpan({ cls: "st-api-card-name", text: provider.name });
-
-			const toggleCollapse = () => {
-				const nowCollapsed = !card.classList.contains("is-collapsed");
-				this.collapsedFreeById.set(provider.id, nowCollapsed);
-				card.classList.toggle("is-collapsed", nowCollapsed);
-				header.setAttribute("aria-expanded", nowCollapsed ? "false" : "true");
-			};
-			header.addEventListener("click", toggleCollapse);
-			header.addEventListener("keydown", (ev) => {
-				if (ev.target !== header) return;
-				if (ev.key !== "Enter" && ev.key !== " ") return;
-				ev.preventDefault();
-				toggleCollapse();
+			const { actions } = this.buildCardHeader(card, {
+				id: provider.id,
+				name: provider.name,
+				isActive,
+				isCollapsed,
+				tag: "免费",
+				tagClass: "is-free",
 			});
 
-			const actions = header.createDiv({ cls: "st-api-card-actions" });
-			const toggleHost = actions.createDiv({ cls: "st-api-card-toggle" });
-			const toggle = new ToggleComponent(toggleHost);
-			toggle.setValue(isActive).onChange(async (value) => {
-				if (value && provider.id === FREE_PROVIDER_IDS.deepl && !settings.deeplApiKey.trim()) {
-					new Notice("请先在下方填写 DeepL API Key");
-					toggle.setValue(false);
+			this.addCardToggle(actions, isActive, async (value) => {
+				if (
+					value &&
+					provider.id === FREE_PROVIDER_IDS.deepl &&
+					!this.plugin.getSecret(DEEPL_API_KEY_SECRET)
+				) {
+					new Notice("请先展开并填写 DeepL API Key");
+					this.render();
 					return;
 				}
 				settings.activeApiId = value ? provider.id : null;
+				if (value) settings.apiCardExpanded[provider.id] = true;
 				await this.plugin.saveSettings();
 				this.render();
 			});
-			toggleHost.addEventListener("click", (ev) => ev.stopPropagation());
-			toggleHost.addEventListener("pointerdown", (ev) => ev.stopPropagation());
 
 			const body = card.createDiv({ cls: "st-api-card-body" });
 			body.createDiv({ cls: "st-api-card-summary", text: provider.desc });
@@ -764,25 +827,32 @@ class ApiManagerModal extends Modal {
 			.setDesc("实例开启访问限制时才需要填写；留空表示匿名调用。")
 			.addText((text) => {
 				text.inputEl.type = "password";
-				text.setPlaceholder("留空表示匿名调用").setValue(settings.libreApiKey);
-				this.saveOnBlur(text.inputEl, () => settings.libreApiKey, (value) => {
-					settings.libreApiKey = value;
-				});
+				text.setPlaceholder("留空表示匿名调用").setValue(
+					this.plugin.getSecret(LIBRE_API_KEY_SECRET)
+				);
+				this.saveOnBlur(
+					text.inputEl,
+					() => this.plugin.getSecret(LIBRE_API_KEY_SECRET),
+					(value) => this.plugin.setSecret(LIBRE_API_KEY_SECRET, value)
+				);
 			});
 	}
 
 	private renderDeepLConfig(card: HTMLElement): void {
-		const settings = this.plugin.settings;
 		const config = card.createDiv({ cls: "st-api-card-config" });
 		new Setting(config)
 			.setName("API Key")
 			.setDesc("在 DeepL 账户的 API 页面获取；免费版 Key 以 :fx 结尾，将自动使用免费接口域名。")
 			.addText((text) => {
 				text.inputEl.type = "password";
-				text.setPlaceholder("xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx:fx").setValue(settings.deeplApiKey);
-				this.saveOnBlur(text.inputEl, () => settings.deeplApiKey, (value) => {
-					settings.deeplApiKey = value;
-				});
+				text.setPlaceholder("xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx:fx").setValue(
+					this.plugin.getSecret(DEEPL_API_KEY_SECRET)
+				);
+				this.saveOnBlur(
+					text.inputEl,
+					() => this.plugin.getSecret(DEEPL_API_KEY_SECRET),
+					(value) => this.plugin.setSecret(DEEPL_API_KEY_SECRET, value)
+				);
 			});
 	}
 
@@ -806,13 +876,26 @@ class ApiManagerModal extends Modal {
 		contentEl.empty();
 		modalSkipContent(contentEl);
 
-		// 顶部：预设选择与添加按钮并排，减少占用空间
+		// 顶部：预设下拉占满剩余宽度，「添加」按钮按内容收紧为固定宽度，未选择预设时禁用。
 		const top = contentEl.createDiv({ cls: "st-api-toolbar st-api-add-toolbar" });
 		let selectedPreset = "";
-		new Setting(top).setName("添加接口").setClass("st-api-add").addButton((btn) =>
+		const addSetting = new Setting(top).setName("添加接口").setClass("st-api-add");
+		let addButtonEl: HTMLButtonElement | null = null;
+		addSetting.addDropdown((dd) => {
+			dd.addOption("", "选择预设");
+			for (const p of API_PRESETS) dd.addOption(p.name, p.name);
+			dd.addOption("__blank__", "空白接口");
+			dd.onChange((value) => {
+				selectedPreset = value;
+				if (addButtonEl) addButtonEl.disabled = !value;
+			});
+		});
+		addSetting.addButton((btn) => {
+			addButtonEl = btn.buttonEl;
 			btn
 				.setButtonText("添加")
 				.setCta()
+				.setDisabled(true)
 				.onClick(async () => {
 					let entry: ApiEntry;
 					if (selectedPreset === "__blank__") {
@@ -827,90 +910,48 @@ class ApiManagerModal extends Modal {
 					}
 					settings.apis.push(entry);
 					if (!settings.activeApiId) settings.activeApiId = entry.id;
+					settings.apiCardExpanded[entry.id] = true;
 					await this.plugin.saveSettings();
 					new Notice(`已添加「${entry.name}」`);
 					this.render();
-				})
-		).addDropdown((dd) => {
-			dd.addOption("", "选择预设");
-			for (const p of API_PRESETS) dd.addOption(p.name, p.name);
-			dd.addOption("__blank__", "空白接口");
-			dd.onChange((value) => {
-				selectedPreset = value;
-			});
+				});
 		});
 
 		this.renderFreeProviders(contentEl);
 		contentEl.createEl("p", {
 			cls: "st-hint",
-			text: "同时最多启用一个接口；全部关闭时按 AI → MyMemory 自动选择。DeepL 与 LibreTranslate 仅在手动启用时使用。",
+			text: "同时最多启用一个接口；全部关闭时回退 MyMemory 免费通道。API Key 保存在 Obsidian 钥匙串，不写入插件数据文件。",
 		});
 
 		if (settings.apis.length === 0) {
 			const empty = contentEl.createDiv({ cls: "st-api-empty" });
 			empty.createEl("p", { text: "还没有自定义接口，添加预设后会显示在这里。" });
-			return;
-		}
+		} else {
+			// 接口列表：沿用上次的展开/收起状态；从未记录时仅当前启用的接口默认展开。
+			contentEl.createDiv({ cls: "st-api-section-label", text: "自定义接口" });
+			const list = contentEl.createDiv({ cls: "st-list st-api-custom-list" });
+			settings.apis.forEach((api) => {
+				const isActive = api.id === settings.activeApiId;
+				const isCollapsed = !this.isExpanded(api.id, isActive);
+				const card = list.createDiv({ cls: this.cardClass(isActive, isCollapsed) });
+				modalSkipContent(card);
+				const { actions, nameEl: title, tagEl } = this.buildCardHeader(card, {
+					id: api.id,
+					name: api.name,
+					isActive,
+					isCollapsed,
+					tag: api.model || "自定义",
+					tagClass: "is-custom",
+				});
 
-		// 接口列表：首次打开时仅激活项展开；之后重绘沿用用户调整过的折叠状态。
-		contentEl.createDiv({ cls: "st-api-section-label", text: "自定义接口" });
-		const list = contentEl.createDiv({ cls: "st-list" });
-		settings.apis.forEach((api) => {
-			const isActive = api.id === settings.activeApiId;
-			const isCollapsed = this.collapsedByApiId.get(api.id) ?? !isActive;
-			this.collapsedByApiId.set(api.id, isCollapsed);
-			const card = list.createDiv({
-				cls: [
-					"st-api-card",
-					isActive ? "is-active" : "",
-					isCollapsed ? "is-collapsed" : "",
-				]
-					.filter(Boolean)
-					.join(" "),
-			});
-			modalSkipContent(card);
+				this.addCardToggle(actions, isActive, async (value) => {
+					settings.activeApiId = value ? api.id : null;
+					if (value) settings.apiCardExpanded[api.id] = true;
+					await this.plugin.saveSettings();
+					this.render();
+				});
 
-			const header = card.createDiv({
-				cls: "st-api-card-header",
-				attr: {
-					role: "button",
-					tabindex: "0",
-					"aria-expanded": isCollapsed ? "false" : "true",
-					"aria-label": `${api.name}（点击展开或收起）`,
-				},
-			});
-			const chevron = header.createSpan({ cls: "st-api-card-chevron" });
-			setIcon(chevron, "chevron-right");
-
-			const main = header.createDiv({ cls: "st-api-card-main" });
-			const titleRow = main.createDiv({ cls: "st-api-card-title-row" });
-			const title = titleRow.createSpan({ cls: "st-api-card-name", text: api.name });
-
-			const toggleCollapse = () => {
-				const nowCollapsed = !card.classList.contains("is-collapsed");
-				this.collapsedByApiId.set(api.id, nowCollapsed);
-				card.classList.toggle("is-collapsed", nowCollapsed);
-				header.setAttribute("aria-expanded", nowCollapsed ? "false" : "true");
-			};
-			header.addEventListener("click", toggleCollapse);
-			header.addEventListener("keydown", (ev) => {
-				if (ev.target !== header) return;
-				if (ev.key !== "Enter" && ev.key !== " ") return;
-				ev.preventDefault();
-				toggleCollapse();
-			});
-
-			const actions = header.createDiv({ cls: "st-api-card-actions" });
-			const toggleHost = actions.createDiv({ cls: "st-api-card-toggle" });
-			const toggle = new ToggleComponent(toggleHost);
-			toggle.setValue(isActive).onChange(async (value) => {
-				settings.activeApiId = value ? api.id : null;
-				await this.plugin.saveSettings();
-				this.render();
-			});
-			toggleHost.addEventListener("click", (ev) => ev.stopPropagation());
-			toggleHost.addEventListener("pointerdown", (ev) => ev.stopPropagation());
-			if (settings.apis.length > 1) {
+				// 删除按钮始终可用：即使只剩一个自定义接口也能删除并回退自动通道。
 				const deleteBtn = actions.createEl("button", { text: "删除", cls: "st-api-delete" });
 				let confirmTimer: number | null = null;
 				deleteBtn.addEventListener("click", async (ev) => {
@@ -927,98 +968,104 @@ class ApiManagerModal extends Modal {
 						return;
 					}
 					if (confirmTimer !== null) window.clearTimeout(confirmTimer);
+					const previousSecretIds = this.plugin.captureApiSecretIds();
 					settings.apis = settings.apis.filter((a) => a.id !== api.id);
-					this.collapsedByApiId.delete(api.id);
-					if (settings.activeApiId === api.id) {
-						settings.activeApiId = null;
-					}
+					this.plugin.reconcileApiSecretIds(previousSecretIds);
+					delete settings.apiCardExpanded[api.id];
+					if (settings.activeApiId === api.id) settings.activeApiId = null;
 					await this.plugin.saveSettings();
 					new Notice("已删除接口");
 					this.render();
 				});
-			}
 
-			const body = card.createDiv({ cls: "st-api-card-body" });
-			const summary = body.createDiv({
-				cls: "st-api-card-summary",
-				text: api.baseUrl || "未设置接口地址",
-			});
-
-			new Setting(body).setName("名称").addText((t) => {
-				t.setValue(api.name);
-				this.saveOnBlur(t.inputEl, () => api.name, (value) => {
-					api.name = value || "未命名接口";
-					t.inputEl.value = api.name;
-					title.textContent = api.name;
+				const body = card.createDiv({ cls: "st-api-card-body" });
+				const summary = body.createDiv({
+					cls: "st-api-card-summary",
+					text: api.baseUrl || "未设置接口地址",
 				});
-			});
-			new Setting(body)
-				.setName("接口地址")
-				.setDesc("OpenAI 兼容的 Base URL")
-				.addText((t) => {
-					t.setPlaceholder("https://api.openai.com/v1").setValue(api.baseUrl);
-					this.saveOnBlur(t.inputEl, () => api.baseUrl, (value) => {
-						api.baseUrl = value.replace(/\/+$/, "");
-						t.inputEl.value = api.baseUrl;
-						summary.textContent = api.baseUrl || "未设置接口地址";
+
+				new Setting(body).setName("名称").addText((t) => {
+					t.setValue(api.name);
+					this.saveOnBlur(t.inputEl, () => api.name, (value) => {
+						const previousSecretIds = this.plugin.captureApiSecretIds();
+						api.name = value || "未命名接口";
+						this.plugin.reconcileApiSecretIds(previousSecretIds);
+						t.inputEl.value = api.name;
+						title.textContent = api.name;
+					});
+				});
+				new Setting(body)
+					.setName("接口地址")
+					.setDesc("OpenAI 兼容的 Base URL")
+					.addText((t) => {
+						t.setPlaceholder("https://api.openai.com/v1").setValue(api.baseUrl);
+						this.saveOnBlur(t.inputEl, () => api.baseUrl, (value) => {
+							api.baseUrl = value.replace(/\/+$/, "");
+							t.inputEl.value = api.baseUrl;
+							summary.textContent = api.baseUrl || "未设置接口地址";
+						});
+					});
+
+				let keyInput!: HTMLInputElement;
+				const keySetting = new Setting(body)
+					.setName("API Key")
+					.setDesc("留空时仅本地模型地址（如 Ollama）会尝试无 Key 调用，其余回退免费通道");
+				keySetting.addText((t) => {
+					keyInput = t.inputEl;
+					keyInput.type = "password";
+					t.setPlaceholder("sk-...").setValue(this.plugin.getApiKey(api));
+					this.saveOnBlur(
+						keyInput,
+						() => this.plugin.getApiKey(api),
+						(value) => this.plugin.setApiKey(api, value)
+					);
+				});
+				keySetting.addExtraButton((button) => {
+					button.setIcon("eye").setTooltip("显示 API Key");
+					button.onClick(() => {
+						const show = keyInput.type === "password";
+						keyInput.type = show ? "text" : "password";
+						button.setIcon(show ? "eye-off" : "eye").setTooltip(show ? "隐藏 API Key" : "显示 API Key");
 					});
 				});
 
-			let keyInput!: HTMLInputElement;
-			const keySetting = new Setting(body).setName("API Key").setDesc("留空时回退免费通道");
-			keySetting.addText((t) => {
-				keyInput = t.inputEl;
-				keyInput.type = "password";
-				t.setPlaceholder("sk-...").setValue(api.apiKey);
-				this.saveOnBlur(keyInput, () => api.apiKey, (value) => {
-					api.apiKey = value;
-				});
-			});
-			keySetting.addExtraButton((button) => {
-				button.setIcon("eye").setTooltip("显示 API Key");
-				button.onClick(() => {
-					const show = keyInput.type === "password";
-					keyInput.type = show ? "text" : "password";
-					button.setIcon(show ? "eye-off" : "eye").setTooltip(show ? "隐藏 API Key" : "显示 API Key");
-				});
-			});
-
-			new Setting(body)
-				.setName("模型")
-				.setDesc("例如 gpt-4o-mini、deepseek-chat")
-				.addText((t) => {
-					t.setValue(api.model);
-					this.saveOnBlur(t.inputEl, () => api.model, (value) => {
-						api.model = value;
+				new Setting(body)
+					.setName("模型")
+					.setDesc("例如 gpt-4o-mini、deepseek-chat")
+					.addText((t) => {
+						t.setValue(api.model);
+						this.saveOnBlur(t.inputEl, () => api.model, (value) => {
+							const previousSecretIds = this.plugin.captureApiSecretIds();
+							api.model = value;
+							this.plugin.reconcileApiSecretIds(previousSecretIds);
+							if (tagEl) tagEl.textContent = api.model || "自定义";
+						});
 					});
-				});
-			new Setting(body)
-				.setName("附加提示词")
-				.setDesc("可选，追加到系统提示")
-				.addTextArea((area) => {
-					area.inputEl.rows = 2;
-					area.setValue(api.extraPrompt);
-					this.saveOnBlur(area.inputEl, () => api.extraPrompt, (value) => {
-						api.extraPrompt = value;
+				new Setting(body)
+					.setName("附加提示词")
+					.setDesc("可选，追加到系统提示")
+					.addTextArea((area) => {
+						area.inputEl.rows = 2;
+						area.setValue(api.extraPrompt);
+						this.saveOnBlur(area.inputEl, () => api.extraPrompt, (value) => {
+							api.extraPrompt = value;
+						});
 					});
-				});
-		});
+			});
+		}
 
-		// 测试
-		const active = settings.apis.find((a) => a.id === settings.activeApiId);
-		const canTest = settings.activeApiId !== null;
-		const testCard = contentEl.createDiv({ cls: "st-api-toolbar" });
+		// 测试：紧凑横排，始终可以验证当前生效的通道（含自动回退免费通道）。
+		const activeLabel = this.plugin.getActiveServiceLabel();
+		const testCard = contentEl.createDiv({ cls: "st-api-toolbar st-api-test" });
 		new Setting(testCard)
 			.setName("测试当前接口")
 			.setDesc(
-				active
-					? `「${active.name}」连通性验证`
-					: canTest
-						? `「${this.plugin.getActiveServiceLabel()}」连通性验证`
-						: "未配置接口时不可用"
+				settings.activeApiId
+					? `「${activeLabel}」连通性验证`
+					: "未启用指定接口，将测试默认回退的免费通道"
 			)
 			.addButton((button) =>
-				button.setDisabled(!canTest).setButtonText("测试").onClick(async () => {
+				button.setButtonText("测试").onClick(async () => {
 					button.setDisabled(true).setButtonText("测试中…");
 					try {
 						const { translations, provider } = await translateTexts(
@@ -1066,7 +1113,7 @@ class PluginProfilesModal extends Modal {
 	}
 
 	onOpen(): void {
-		this.titleEl.setText("插件独立规则");
+		this.titleEl.setText("插件级规则");
 		this.modalEl.addClass("st-profiles-modal");
 		modalSkipContent(this.contentEl);
 		this.render();
@@ -1088,8 +1135,8 @@ class PluginProfilesModal extends Modal {
 			parts.push(this.plugin.settings.autoTranslate ? "自动联网" : "自动联网（待全局开启）");
 		}
 		if (profile.skip.length > 0) parts.push(`忽略 ${profile.skip.length} 条`);
-		if ((profile.excludePatterns?.length ?? 0) > 0) {
-			parts.push(`排除 ${profile.excludePatterns?.length} 条`);
+		if ((profile.disabledControls?.length ?? 0) > 0) {
+			parts.push(`不翻译控件 ${profile.disabledControls!.length} 个`);
 		}
 		return parts.length > 0 ? parts.join(" · ") : "跟随全局";
 	}
@@ -1111,7 +1158,7 @@ class PluginProfilesModal extends Modal {
 
 		new Setting(contentEl)
 			.setName("批量操作")
-			.setDesc("同时控制替换翻译与自动翻译，保留各插件的排除规则和忽略名单。")
+			.setDesc("同时控制替换翻译与自动翻译，保留各插件的忽略名单与不翻译控件。")
 			.addButton((btn) =>
 				btn.setButtonText("全部启用").onClick(async () => {
 					await this.plugin.setAllPluginsEnabled(true);
@@ -1247,38 +1294,11 @@ class PluginProfilesModal extends Modal {
 		if (expanded) syncDetails(false);
 	}
 
-	/** 展开后的独立规则：翻译概况、额外排除正则与专属忽略名单。 */
+	/** 展开后的插件级规则：翻译概况、专属忽略名单与不翻译的控件。 */
 	private renderDetails(details: HTMLElement, id: string, profile: PluginProfile): void {
 		const save = () => this.plugin.savePluginProfile(id, profile);
 
 		this.renderStats(details, id, profile);
-
-		new Setting(details)
-			.setName("额外排除规则")
-			.setDesc("每行一条正则，只对该插件生效，并与全局排除规则叠加。")
-			.addTextArea((area) => {
-				area.inputEl.rows = 4;
-				area.setValue((profile.excludePatterns ?? []).join("\n"));
-				area.inputEl.addEventListener("blur", async () => {
-					const valid: string[] = [];
-					const invalid: string[] = [];
-					for (const line of area.getValue().split(/\r?\n/)) {
-						const pattern = line.trim();
-						if (!pattern) continue;
-						try {
-							new RegExp(pattern, "i");
-							valid.push(pattern);
-						} catch {
-							invalid.push(pattern);
-						}
-					}
-					profile.excludePatterns = valid;
-					if (invalid.length > 0) {
-						new Notice(`已忽略 ${invalid.length} 条无效正则：${invalid.join("；")}`);
-					}
-					await save();
-				});
-			});
 
 		new Setting(details)
 			.setName("专属忽略名单")
@@ -1288,6 +1308,20 @@ class PluginProfilesModal extends Modal {
 				area.setValue(profile.skip.join("\n"));
 				area.inputEl.addEventListener("blur", async () => {
 					profile.skip = area.getValue().split(/\r?\n/).map((x) => x.trim()).filter(Boolean);
+					await save();
+				});
+			});
+
+		new Setting(details)
+			.setName("不翻译的控件")
+			.setDesc("在页面上用悬浮球菜单「选择控件是否翻译」点选添加；每行一条规则（如 setting:标题、button:按钮文字），删除行即恢复翻译。")
+			.addTextArea((area) => {
+				area.inputEl.rows = 4;
+				area.setValue((profile.disabledControls ?? []).join("\n"));
+				area.inputEl.addEventListener("blur", async () => {
+					profile.disabledControls = normalizeControlRules(
+						area.getValue().split(/\r?\n/)
+					);
 					await save();
 				});
 			});
@@ -1324,7 +1358,6 @@ class PluginProfilesModal extends Modal {
 			: [
 				{ label: "已缓存译文", value: stats.cached },
 				{ label: "专属忽略", value: stats.skipped },
-				{ label: "额外排除", value: stats.excludeRules },
 			];
 		for (const tile of tiles) {
 			const cell = grid.createDiv({
@@ -1363,37 +1396,6 @@ class PluginProfilesModal extends Modal {
    悬浮球外观调整 Modal
    ============================================================ */
 
-/** 把本地图片压缩成小尺寸 data URL，避免插件数据文件过大。 */
-function readFabImageFile(file: File, maxSize = 256): Promise<string> {
-	return new Promise((resolve, reject) => {
-		const reader = new FileReader();
-		reader.onerror = () => reject(new Error("读取图片失败"));
-		reader.onload = () => {
-			const img = new Image();
-			img.onerror = () => reject(new Error("无法识别图片格式"));
-			img.onload = () => {
-				try {
-					const scale = Math.min(1, maxSize / Math.max(img.width, img.height));
-					const canvas = document.createElement("canvas");
-					canvas.width = Math.max(1, Math.round(img.width * scale));
-					canvas.height = Math.max(1, Math.round(img.height * scale));
-					const ctx = canvas.getContext("2d");
-					if (!ctx) {
-						resolve(String(reader.result));
-						return;
-					}
-					ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-					resolve(canvas.toDataURL("image/png"));
-				} catch (error) {
-					reject(error instanceof Error ? error : new Error("处理图片失败"));
-				}
-			};
-			img.src = String(reader.result);
-		};
-		reader.readAsDataURL(file);
-	});
-}
-
 class FabAppearanceModal extends Modal {
 	private readonly _afterClose?: () => void;
 	private readonly plugin: SettingsPageTranslator;
@@ -1405,94 +1407,213 @@ class FabAppearanceModal extends Modal {
 	}
 
 	onOpen(): void {
-		this.titleEl.setText("悬浮球外观调整");
+		this.titleEl.setText("悬浮球外观");
 		this.modalEl.addClass("st-fab-appearance-modal");
 		modalSkipContent(this.contentEl);
 
 		const settings = this.plugin.settings;
+		const { contentEl } = this;
 
-		// 预览小球（static 位置，仅展示）
-		this.contentEl.createEl("p", { cls: "st-hint", text: "实时预览：" });
-		const previewWrap = this.contentEl.createDiv({ cls: "st-fab-preview-wrap" });
-		const preview = previewWrap.createDiv({ cls: "st-fab st-fab-preview is-medium st-fab--accent" });
+		const previewWrap = contentEl.createDiv({ cls: "st-fab-preview-wrap" });
+		const preview = previewWrap.createDiv({
+			cls: `st-fab st-fab-preview is-medium st-fab--${settings.fabPreset}`,
+		});
 		preview.style.position = "static";
 		preview.dataset.state = "idle";
-		const toggle = preview.createEl("button", { cls: "st-fab-toggle" });
-		toggle.type = "button";
+		const previewToggle = preview.createEl("button", { cls: "st-fab-toggle" });
+		previewToggle.type = "button";
+		previewToggle.tabIndex = -1;
 
-		// Style Settings 中保存过的变量优先级更高，提前说明避免误以为这里调整无效。
-		const overridden = [
-			["--st-fab-size", "大小"],
-			["--st-fab-opacity", "不透明度"],
-			["--st-fab-bg", "背景色"],
-			["--st-fab-icon", "图标"],
-			["--st-fab-image", "背景图片"],
-		]
-			.filter(([name]) => getComputedStyle(document.body).getPropertyValue(name).trim() !== "")
-			.map(([, label]) => label);
-		if (overridden.length) {
-			this.contentEl.createEl("p", {
-				cls: "st-hint",
-				text: `检测到 Style Settings 已设置${overridden.join("、")}，实际悬浮球优先使用那里的值；如需在这里调整，请先在 Style Settings 中重置对应项。`,
-			});
-		}
-
-		// 预览同步：样式完全由 CSS 变量驱动，与正式悬浮球保持一致。
 		const syncPreview = () => {
 			preview.classList.remove("is-small", "is-medium", "is-large");
-			if (!settings.fabUseStyleSettings) preview.classList.add(`is-${settings.fabSize}`);
-			for (const s of BUILTIN_STYLES) {
-				preview.classList.toggle(`st-fab--${s.id}`, s.id === settings.activeStyleId);
+			preview.classList.add(`is-${settings.fabSize}`);
+			for (const preset of FAB_PRESETS) {
+				preview.classList.toggle(`st-fab--${preset.id}`, preset.id === settings.fabPreset);
 			}
-			preview.style.removeProperty("--st-fab-opacity");
-			if (!settings.fabUseStyleSettings) {
-				preview.style.setProperty("--st-fab-opacity", String(settings.fabOpacity));
+			for (const shape of FAB_SHAPES) {
+				preview.classList.toggle(`is-${shape.id}`, shape.id === settings.fabShape);
 			}
-			const vars: Array<[string, string]> = settings.fabUseStyleSettings
-				? []
-				: [
-					["--st-fab-icon", settings.fabIcon.trim() ? JSON.stringify(settings.fabIcon.trim()) : ""],
-					["--st-fab-image", settings.fabImage.trim() ? `url("${settings.fabImage.trim()}")` : ""],
-					["--st-fab-bg", settings.fabColor.trim()],
-				];
-			for (const [name, value] of vars) {
-				if (value) preview.style.setProperty(name, value);
-				else preview.style.removeProperty(name);
-			}
-			preview.classList.toggle("has-image", !settings.fabUseStyleSettings && !!settings.fabImage.trim());
+			preview.style.setProperty("--st-fab-opacity", String(settings.fabOpacity));
+			preview.style.setProperty("--st-fab-custom", settings.fabColor);
+			preview.style.setProperty("--st-fab-custom-fg", fabContrastColor(settings.fabColor));
 		};
 		syncPreview();
 
-		this.contentEl.createEl("hr");
-
-		new Setting(this.contentEl).setName("样式").addDropdown((dd) => {
-			for (const s of BUILTIN_STYLES) dd.addOption(s.id, s.label);
-			dd.setValue(settings.activeStyleId);
-			dd.onChange(async (value) => {
-				settings.activeStyleId = value as BuiltinStyleId;
+		const presetField = contentEl.createDiv({ cls: "st-fab-preset-field" });
+		presetField.createDiv({ cls: "st-fab-field-label", text: "外观模式" });
+		const presetGrid = presetField.createDiv({ cls: "st-fab-preset-grid" });
+		const presetButtons: HTMLButtonElement[] = [];
+		const presetBalls: HTMLElement[] = [];
+		const syncPresetButtons = () => {
+			for (const button of presetButtons) {
+				const active = button.dataset.preset === settings.fabPreset;
+				button.classList.toggle("is-active", active);
+				button.setAttribute("aria-pressed", active ? "true" : "false");
+			}
+		};
+		for (const preset of FAB_PRESETS) {
+			const button = presetGrid.createEl("button", {
+				cls: "st-fab-preset-card",
+				attr: {
+					type: "button",
+					"aria-label": `外观模式：${preset.label}（${preset.desc}）`,
+					"aria-pressed": "false",
+				},
+			});
+			button.dataset.preset = preset.id;
+			const stage = button.createDiv({ cls: "st-fab-preset-stage" });
+			const ball = stage.createSpan({ cls: `st-fab-preset-ball st-fab--${preset.id}` });
+			presetBalls.push(ball);
+			button.createDiv({ cls: "st-fab-preset-name", text: preset.label });
+			button.createDiv({ cls: "st-fab-preset-desc", text: preset.desc });
+			button.addEventListener("click", async () => {
+				settings.fabPreset = preset.id;
 				await this.plugin.saveSettings();
+				syncPresetButtons();
+				syncCustomUI();
 				syncPreview();
 				this.plugin.updateFab();
 			});
+			presetButtons.push(button);
+		}
+		syncPresetButtons();
+
+		// 自定义主色：仅在选择「自定义」时展开，快捷色板 + 任意取色。
+		const customField = contentEl.createDiv({ cls: "st-fab-custom-field" });
+		customField.createDiv({ cls: "st-fab-field-label", text: "自定义主色" });
+		const customRow = customField.createDiv({ cls: "st-fab-custom-row" });
+		const swatchWrap = customRow.createDiv({
+			cls: "st-fab-swatch-wrap",
+			attr: { role: "group", "aria-label": "快捷主色" },
 		});
+		const swatches: HTMLButtonElement[] = [];
+		const colorInput = customRow.createEl("input", {
+			cls: "st-fab-color-input",
+			attr: { type: "color", "aria-label": "选择自定义主色" },
+		});
+		const colorValue = customRow.createSpan({ cls: "st-fab-color-value" });
 
-		new Setting(this.contentEl)
-			.setName("尺寸")
-			.setDesc("选「中」时跟随 Style Settings 或默认 52px；选「小」「大」时以此处为准。")
-			.addDropdown((dd) => {
-				for (const s of FAB_SIZES) dd.addOption(s.id, s.label);
-				dd.setValue(settings.fabSize);
-				dd.onChange(async (value) => {
-					settings.fabSize = value as FabSize;
-					await this.plugin.saveSettings();
-					syncPreview();
-					this.plugin.updateFab();
-				});
+		const syncCustomUI = () => {
+			presetGrid.style.setProperty("--st-fab-custom", settings.fabColor);
+			presetGrid.style.setProperty("--st-fab-custom-fg", fabContrastColor(settings.fabColor));
+			customField.style.display = settings.fabPreset === "custom" ? "" : "none";
+			colorInput.value = settings.fabColor;
+			colorValue.textContent = settings.fabColor.toUpperCase();
+			for (const swatch of swatches) {
+				const active = swatch.dataset.color === settings.fabColor;
+				swatch.classList.toggle("is-active", active);
+				swatch.setAttribute("aria-pressed", active ? "true" : "false");
+			}
+			// 自定义预设卡片里的预览球同步显示当前主色。
+			for (const ball of presetBalls) {
+				if (!ball.classList.contains("st-fab--custom")) continue;
+				ball.style.setProperty("--st-fab-custom", settings.fabColor);
+				ball.style.setProperty("--st-fab-custom-fg", fabContrastColor(settings.fabColor));
+			}
+		};
+		const applyCustomColor = (value: string) => {
+			settings.fabColor = value.toLowerCase();
+			settings.fabPreset = "custom";
+			syncCustomUI();
+			syncPresetButtons();
+			syncPreview();
+			this.plugin.updateFab();
+		};
+		for (const color of FAB_COLORS) {
+			const swatch = swatchWrap.createEl("button", {
+				cls: "st-fab-swatch",
+				attr: {
+					type: "button",
+					"aria-label": `自定义主色：${color.label}`,
+					"aria-pressed": "false",
+					title: color.label,
+				},
 			});
+			swatch.dataset.color = color.value;
+			swatch.style.setProperty("--st-swatch-color", color.value);
+			swatch.addEventListener("click", async () => {
+				applyCustomColor(color.value);
+				await this.plugin.saveSettings();
+			});
+			swatches.push(swatch);
+		}
+		colorInput.addEventListener("input", () => {
+			applyCustomColor(colorInput.value);
+		});
+		colorInput.addEventListener("change", async () => {
+			await this.plugin.saveSettings();
+		});
+		syncCustomUI();
 
-		new Setting(this.contentEl)
+		const sizeSetting = new Setting(contentEl)
+			.setName("大小")
+			.setDesc("三档缩放；移动端会自动放大触控面积。");
+		const sizeSeg = sizeSetting.controlEl.createDiv({
+			cls: "st-fab-seg",
+			attr: { role: "group", "aria-label": "悬浮球大小" },
+		});
+		const sizeButtons: HTMLButtonElement[] = [];
+		const syncSizeButtons = () => {
+			for (const button of sizeButtons) {
+				const active = button.dataset.size === settings.fabSize;
+				button.classList.toggle("is-active", active);
+				button.setAttribute("aria-pressed", active ? "true" : "false");
+			}
+		};
+		for (const size of FAB_SIZES) {
+			const button = sizeSeg.createEl("button", {
+				cls: "st-fab-seg-btn",
+				text: size.label,
+				attr: { type: "button", "aria-pressed": "false" },
+			});
+			button.dataset.size = size.id;
+			button.addEventListener("click", async () => {
+				settings.fabSize = size.id;
+				await this.plugin.saveSettings();
+				syncSizeButtons();
+				syncPreview();
+				this.plugin.updateFab();
+			});
+			sizeButtons.push(button);
+		}
+		syncSizeButtons();
+
+		const shapeSetting = new Setting(contentEl)
+			.setName("形态")
+			.setDesc("圆形省空间；胶囊显示「翻译」文字，移动端更容易点按。");
+		const shapeSeg = shapeSetting.controlEl.createDiv({
+			cls: "st-fab-seg",
+			attr: { role: "group", "aria-label": "悬浮球形态" },
+		});
+		const shapeButtons: HTMLButtonElement[] = [];
+		const syncShapeButtons = () => {
+			for (const button of shapeButtons) {
+				const active = button.dataset.shape === settings.fabShape;
+				button.classList.toggle("is-active", active);
+				button.setAttribute("aria-pressed", active ? "true" : "false");
+			}
+		};
+		for (const shape of FAB_SHAPES) {
+			const button = shapeSeg.createEl("button", {
+				cls: "st-fab-seg-btn",
+				text: shape.label,
+				attr: { type: "button", "aria-pressed": "false" },
+			});
+			button.dataset.shape = shape.id;
+			button.addEventListener("click", async () => {
+				settings.fabShape = shape.id;
+				await this.plugin.saveSettings();
+				syncShapeButtons();
+				syncPreview();
+				this.plugin.updateFab();
+			});
+			shapeButtons.push(button);
+		}
+		syncShapeButtons();
+
+		new Setting(contentEl)
 			.setName("不透明度")
-			.setDesc("悬停或展开时会自动恢复完全不透明；保持 100% 时跟随 Style Settings。")
+			.setDesc("最低 30%；悬停或展开时会自动恢复完全不透明。")
 			.addSlider((slider) =>
 				slider
 					.setLimits(0.3, 1, 0.05)
@@ -1506,355 +1627,14 @@ class FabAppearanceModal extends Modal {
 					})
 			);
 
-		new Setting(this.contentEl)
-			.setName("图标")
-			.setDesc("文字或 emoji，留空显示「译」；设置了背景图片时以图片为准。")
-			.addText((text) => {
-				text.setPlaceholder("译");
-				text.setValue(settings.fabIcon);
-				text.onChange(async (value) => {
-					settings.fabIcon = value;
-					await this.plugin.saveSettings();
-					syncPreview();
-					this.plugin.updateFab();
-				});
+		const footer = contentEl.createDiv({ cls: "st-fab-appearance-footer" });
+		footer.createSpan({ cls: "st-fab-appearance-tip", text: "拖动可调整位置；移动端推荐胶囊形态，更易点按。" });
+		footer
+			.createEl("button", { text: "重置位置", attr: { type: "button" } })
+			.addEventListener("click", () => {
+				this.plugin.resetFabPosition();
+				new Notice("位置已重置，下次打开设置页时生效");
 			});
-
-		let imageEl: HTMLInputElement | null = null;
-		const imageSetting = new Setting(this.contentEl)
-			.setName("背景图片")
-			.setDesc("可输入网络地址，或点击「选择图片」从本地导入；本地图片会压缩到 256px 内保存，留空则使用文字图标。");
-		imageSetting.addText((text) => {
-			imageEl = text.inputEl;
-			text.setPlaceholder("https://example.com/icon.png");
-			text.setValue(settings.fabImage);
-			text.onChange(async (value) => {
-				settings.fabImage = value.trim();
-				await this.plugin.saveSettings();
-				syncPreview();
-				this.plugin.updateFab();
-			});
-		});
-		imageSetting.addButton((btn) =>
-			btn.setButtonText("选择图片").onClick(() => {
-				const input = document.createElement("input");
-				input.type = "file";
-				input.accept = "image/*";
-				input.style.display = "none";
-				this.contentEl.appendChild(input);
-				input.addEventListener("change", () => {
-					const file = input.files?.[0];
-					input.remove();
-					if (!file) return;
-					void readFabImageFile(file)
-						.then(async (dataUrl) => {
-							settings.fabImage = dataUrl;
-							await this.plugin.saveSettings();
-							if (imageEl) imageEl.value = dataUrl;
-							syncPreview();
-							this.plugin.updateFab();
-							new Notice("已使用本地图片作为悬浮球背景");
-						})
-						.catch((error: unknown) => {
-							new Notice(error instanceof Error ? error.message : "读取图片失败");
-						});
-				});
-				input.click();
-			})
-		);
-		imageSetting.addButton((btn) =>
-			btn.setButtonText("清除").onClick(async () => {
-				settings.fabImage = "";
-				await this.plugin.saveSettings();
-				if (imageEl) imageEl.value = "";
-				syncPreview();
-				this.plugin.updateFab();
-			})
-		);
-
-		// 背景预设用色块直接选择，免去手写渐变或颜色值。
-		const backgrounds = [
-			{ name: "主题", value: "" },
-			{ name: "紫色", value: "linear-gradient(135deg, #7c5cff, #a78bfa)" },
-			{ name: "蓝色", value: "linear-gradient(135deg, #2563eb, #60a5fa)" },
-			{ name: "青色", value: "linear-gradient(135deg, #0891b2, #22d3ee)" },
-			{ name: "绿色", value: "linear-gradient(135deg, #059669, #34d399)" },
-			{ name: "橙色", value: "linear-gradient(135deg, #ea580c, #fb923c)" },
-		];
-		const paletteSetting = new Setting(this.contentEl)
-			.setName("背景预设")
-			.setDesc("用于「强调色渐变」样式；点击色块即可应用，「主题」跟随当前 Obsidian 主题。");
-		const palette = paletteSetting.controlEl.createDiv({ cls: "st-fab-palette" });
-		let colorText!: HTMLInputElement;
-		let colorPicker!: HTMLInputElement;
-		const syncColorControls = () => {
-			colorText.value = settings.fabColor;
-			const hex = settings.fabColor.match(/^#([\da-f]{3}|[\da-f]{6})$/i)?.[1];
-			if (hex) {
-				colorPicker.value = hex.length === 3
-					? `#${hex.split("").map((char) => char + char).join("")}`
-					: `#${hex}`;
-			}
-			palette.querySelectorAll<HTMLButtonElement>("button").forEach((button) => {
-				button.classList.toggle("is-active", button.dataset.value === settings.fabColor);
-			});
-		};
-		for (const background of backgrounds) {
-			const button = palette.createEl("button", {
-				cls: "st-fab-color-swatch",
-				attr: { type: "button", title: background.name, "aria-label": `背景：${background.name}` },
-			});
-			button.dataset.value = background.value;
-			button.style.background = background.value ||
-				"linear-gradient(135deg, var(--interactive-accent), var(--interactive-accent-hover))";
-			if (!background.value) button.textContent = "主题";
-			button.addEventListener("click", async () => {
-				settings.fabColor = background.value;
-				await this.plugin.saveSettings();
-				syncColorControls();
-				syncPreview();
-				this.plugin.updateFab();
-			});
-		}
-
-		const colorSetting = new Setting(this.contentEl)
-			.setName("自定义颜色")
-			.setDesc("仅用于「强调色渐变」样式；可用取色器选择纯色，也可输入颜色或 CSS 渐变，留空跟随主题或 Style Settings。");
-		colorSetting.addText((text) => {
-			colorText = text.inputEl;
-			text.setPlaceholder("#7c5cff 或 linear-gradient(...)");
-			text.setValue(settings.fabColor);
-			text.inputEl.addEventListener("blur", async () => {
-				const value = text.inputEl.value.trim();
-				if (value && !CSS.supports("background", value)) {
-					new Notice("颜色或背景格式无效，请输入 CSS 颜色或渐变");
-					text.setValue(settings.fabColor);
-					return;
-				}
-				settings.fabColor = value;
-				await this.plugin.saveSettings();
-				syncColorControls();
-				syncPreview();
-				this.plugin.updateFab();
-			});
-		});
-		colorPicker = colorSetting.controlEl.createEl("input", {
-			cls: "st-fab-color-picker",
-			attr: { type: "color", value: "#7c5cff", "aria-label": "选择悬浮球纯色" },
-		});
-		colorSetting.controlEl.prepend(colorPicker);
-		colorPicker.addEventListener("change", async () => {
-			settings.fabColor = colorPicker.value;
-			await this.plugin.saveSettings();
-			syncColorControls();
-			syncPreview();
-			this.plugin.updateFab();
-		});
-		syncColorControls();
-
-		new Setting(this.contentEl)
-			.setName("使用 Style Settings 调整外观")
-			.setDesc("开启后完全交给 Style Settings；关闭时，只要 Style Settings 里设置过对应变量，也会优先使用那里的值。")
-			.addToggle((t) =>
-				t.setValue(settings.fabUseStyleSettings).onChange(async (value) => {
-					settings.fabUseStyleSettings = value;
-					await this.plugin.saveSettings();
-					syncPreview();
-					this.plugin.updateFab();
-				})
-			);
-
-		new Setting(this.contentEl)
-			.setName("复制样式变量")
-			.setDesc("复制一份可直接用于 CSS 片段的悬浮球变量。")
-			.addButton((btn) =>
-				btn.setButtonText("复制").onClick(async () => {
-					const snippet = [
-						"/* 插件界面翻译 · 悬浮球 */",
-						"body {",
-						"\t--st-fab-size: 56px;",
-						"\t--st-fab-opacity: 0.9;",
-						"\t--st-fab-bg: linear-gradient(135deg, #7c5cff, #a78bfa);",
-						"\t--st-fab-color: #ffffff;",
-						'\t--st-fab-icon: "🌐";',
-						"\t--st-fab-icon-size: 22px;",
-						"\t--st-fab-radius: 50%;",
-						"\t--st-fab-shadow: 0 6px 18px rgba(0, 0, 0, 0.28);",
-						'\t--st-fab-image: none;',
-						"}",
-					].join("\n");
-					try {
-						await navigator.clipboard.writeText(snippet);
-						new Notice("样式变量已复制，可粘贴到 CSS 片段或 Style Settings");
-					} catch {
-						new Notice("复制失败，请手动选择变量文本");
-					}
-				})
-			);
-
-		this.contentEl.createEl("hr");
-
-		new Setting(this.contentEl)
-			.setName("重置位置")
-			.setDesc("清除记住的拖动位置，让悬浮球回到屏幕右下角。")
-			.addButton((btn) =>
-				btn.setButtonText("重置位置").onClick(() => {
-					this.plugin.resetFabPosition();
-					new Notice("位置已重置，下次打开设置页时生效");
-				})
-			);
-	}
-
-	onClose(): void {
-		this.contentEl.empty();
-		this._afterClose?.();
-	}
-}
-
-/* ============================================================
-   正则排除规则 Modal
-   ============================================================ */
-
-class ExcludePatternsModal extends Modal {
-	private readonly _afterClose?: () => void;
-
-	constructor(
-		app: App,
-		private readonly plugin: SettingsPageTranslator,
-		onClose?: () => void
-	) {
-		super(app);
-		this._afterClose = onClose;
-	}
-
-	onOpen(): void {
-		this.titleEl.setText("排除规则");
-		this.modalEl.addClass("st-exclude-modal");
-		modalSkipContent(this.contentEl);
-		const { contentEl } = this;
-
-		contentEl.createEl("p", {
-			cls: "st-hint",
-			text: "逐条添加正则表达式（不区分大小写），输入时会实时匹配已翻译的原文；命中后不会出现在选译清单，也不会自动翻译。",
-		});
-		const originals = this.plugin.cache.listOriginals();
-		const escapeRegExp = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-		const list = contentEl.createDiv({ cls: "st-rule-list" });
-		const rows: HTMLInputElement[] = [];
-		const addRow = (value = "") => {
-			const item = list.createDiv({ cls: "st-rule-item" });
-			const row = item.createDiv({ cls: "st-rule-row" });
-			const input = row.createEl("input", {
-				cls: "st-rule-input",
-				attr: { type: "text", spellcheck: "false", placeholder: "例如：^v?\\d+\\.\\d+" },
-			});
-			input.value = value;
-			const match = item.createDiv({ cls: "st-rule-match" });
-			let timer: number | null = null;
-			const update = () => {
-				if (timer !== null) window.clearTimeout(timer);
-				timer = window.setTimeout(() => {
-					timer = null;
-					if (!item.isConnected) return;
-					match.textContent = "";
-					match.classList.remove("is-invalid");
-					row.classList.remove("is-invalid");
-					const pattern = input.value.trim();
-					if (!pattern) return;
-					let regexp: RegExp;
-					try {
-						regexp = new RegExp(pattern, "i");
-					} catch {
-						row.classList.add("is-invalid");
-						match.classList.add("is-invalid");
-						match.textContent = "正则无效";
-						return;
-					}
-					let total = 0;
-					const samples: string[] = [];
-					for (const text of originals) {
-						if (!regexp.test(text)) continue;
-						total += 1;
-						if (samples.length < 3) samples.push(text);
-					}
-					if (total === 0) {
-						match.textContent = originals.length === 0 ? "暂无已翻译内容可供测试" : "未匹配到已翻译原文";
-						return;
-					}
-					match.textContent = `匹配已翻译原文 ${total} 条：`;
-					for (const sample of samples) {
-						const chip = match.createEl("button", {
-							cls: "st-rule-sample",
-							text: sample,
-							attr: { type: "button", title: "点击生成这条原文的精确规则" },
-						});
-						chip.addEventListener("click", () => {
-							input.value = `^${escapeRegExp(sample)}$`;
-							update();
-						});
-					}
-				}, 180);
-			};
-			input.addEventListener("input", () => {
-				row.classList.remove("is-invalid");
-				update();
-			});
-			const remove = row.createEl("button", {
-				cls: "st-rule-remove",
-				text: "×",
-				attr: { type: "button", "aria-label": "删除这条规则" },
-			});
-			remove.addEventListener("click", () => {
-				if (timer !== null) window.clearTimeout(timer);
-				const index = rows.indexOf(input);
-				if (index >= 0) rows.splice(index, 1);
-				item.remove();
-			});
-			rows.push(input);
-			update();
-		};
-		for (const pattern of this.plugin.settings.excludePatterns) addRow(pattern);
-
-		const error = contentEl.createDiv({ cls: "st-hint st-exclude-error" });
-		const actions = contentEl.createDiv({ cls: "st-rule-actions" });
-		actions.createEl("button", { text: "＋ 添加规则" }).addEventListener("click", () => {
-			addRow();
-			rows[rows.length - 1]?.focus();
-		});
-		actions.createEl("button", { text: "恢复默认" }).addEventListener("click", () => {
-			rows.splice(0, rows.length);
-			list.empty();
-			for (const pattern of DEFAULT_EXCLUDE_PATTERNS) addRow(pattern);
-			error.textContent = "";
-		});
-
-		const footer = contentEl.createDiv({ cls: "st-exclude-footer" });
-		footer.createEl("button", { text: "取消" }).addEventListener("click", () => this.close());
-		footer.createEl("button", { text: "保存", cls: "mod-cta" }).addEventListener("click", async () => {
-			const patterns: string[] = [];
-			const invalid: string[] = [];
-			for (const input of rows) {
-				const pattern = input.value.trim();
-				if (!pattern) continue;
-				try {
-					new RegExp(pattern, "i");
-					patterns.push(pattern);
-				} catch {
-					invalid.push(pattern);
-					input.parentElement?.classList.add("is-invalid");
-				}
-			}
-			if (invalid.length > 0) {
-				error.textContent = `正则无效：${invalid[0]}`;
-				return;
-			}
-			const unique = Array.from(new Set(patterns));
-			this.plugin.settings.excludePatterns = unique;
-			await this.plugin.saveSettings();
-			this.plugin.reapplyExclusions();
-			new Notice(`已保存 ${unique.length} 条排除规则`);
-			this.close();
-		});
 	}
 
 	onClose(): void {
@@ -1946,6 +1726,80 @@ class SkipListModal extends Modal {
 	}
 }
 
+
+/* ============================================================
+   用户创建的内容：保护范围选择器 Modal
+   ============================================================ */
+
+class UserContentModal extends Modal {
+	private readonly _afterClose?: () => void;
+
+	constructor(
+		app: App,
+		private readonly plugin: SettingsPageTranslator,
+		onClose?: () => void
+	) {
+		super(app);
+		this._afterClose = onClose;
+	}
+
+	onOpen(): void {
+		this.titleEl.setText("用户创建的内容");
+		this.modalEl.addClass("st-skip-modal");
+		modalSkipContent(this.contentEl);
+		const { contentEl } = this;
+
+		contentEl.createEl("p", {
+			text: "每行一个 CSS 选择器，命中的区域视为用户创建的名称（如模板名、预设名、选项名），保持原文不翻译。",
+			cls: "st-hint",
+		});
+
+		const textarea = contentEl.createEl("textarea", {
+			cls: "st-user-content-textarea",
+			attr: { rows: "10", spellcheck: "false", placeholder: ".choiceListItemName" },
+		});
+		textarea.value = this.plugin.settings.userContentSelectors.join("\n");
+
+		const footer = contentEl.createDiv({ cls: "st-rule-footer" });
+		footer
+			.createEl("button", { text: "恢复默认" })
+			.addEventListener("click", () => {
+				textarea.value = DEFAULT_USER_CONTENT_SELECTORS.join("\n");
+			});
+		footer.createEl("button", { text: "取消" }).addEventListener("click", () => this.close());
+		footer.createEl("button", { text: "保存", cls: "mod-cta" }).addEventListener("click", async () => {
+			const lines = textarea.value
+				.split(/\r?\n/)
+				.map((line) => line.trim())
+				.filter(Boolean);
+			const valid: string[] = [];
+			const invalid: string[] = [];
+			for (const selector of Array.from(new Set(lines))) {
+				try {
+					document.createDocumentFragment().querySelector(selector);
+					valid.push(selector);
+				} catch {
+					invalid.push(selector);
+				}
+			}
+			this.plugin.settings.userContentSelectors = valid;
+			this.plugin.applyUserContentSettings();
+			await this.plugin.saveSettings();
+			new Notice(
+				invalid.length > 0
+					? `已保存 ${valid.length} 条；忽略 ${invalid.length} 条无效选择器`
+					: `已保存 ${valid.length} 条用户内容区域`
+			);
+			this._afterClose?.();
+			this.close();
+		});
+	}
+
+	onClose(): void {
+		this.contentEl.empty();
+	}
+}
+
 /* ============================================================
    配置备份与恢复 Modal
    ============================================================ */
@@ -1954,14 +1808,11 @@ interface TranslatorBackup {
 	type: "settings-page-translator-backup";
 	version: 1;
 	exportedAt: string;
-	apis: ApiEntry[];
+	apis: Array<ApiEntry & { apiKey?: string }>;
 	activeApiId: string | null;
 	pluginProfiles: Record<string, PluginProfile>;
 	skip: string[];
-	excludePatterns?: string[];
 	targetLang?: string;
-	glossary?: string;
-	allowKeylessApi?: boolean;
 	autoTranslate?: boolean;
 	cache: Record<string, Record<string, string>>;
 	/** 原文所属插件，用于恢复按插件隔离的缓存。 */
@@ -1990,7 +1841,7 @@ class BackupModal extends Modal {
 
 		new Setting(contentEl)
 			.setName("导出时包含 API Key")
-			.setDesc("默认关闭。开启后备份文件会包含明文密钥，请妥善保管。")
+			.setDesc("默认关闭。开启后会从 Obsidian 钥匙串读取密钥并写入备份文件，请妥善保管。")
 			.addToggle((toggle) => toggle.setValue(this.includeKeys).onChange((value) => {
 				this.includeKeys = value;
 			}));
@@ -2041,7 +1892,7 @@ class BackupModal extends Modal {
 
 		contentEl.createEl("p", {
 			cls: "st-hint",
-			text: "导入采用合并方式：同 ID 接口会更新，未包含的 API Key 保留本地原值；忽略名单和译文缓存会合并，不会清空现有数据。目标语言属于本机偏好，不会被备份覆盖。",
+			text: "导入采用合并方式：同 ID 接口会更新，备份里未包含或为空的 API Key 保留钥匙串中的原值；忽略名单和译文缓存会合并，不会清空现有数据。目标语言属于本机偏好，不会被备份覆盖。",
 		});
 		new Setting(contentEl).setName("恢复配置").addButton((btn) =>
 			btn.setButtonText("合并导入").setCta().onClick(async () => {
@@ -2071,15 +1922,12 @@ class BackupModal extends Modal {
 			exportedAt: new Date().toISOString(),
 			apis: settings.apis.map((api) => ({
 				...api,
-				apiKey: this.includeKeys ? api.apiKey : "",
+				apiKey: this.includeKeys ? this.plugin.getApiKey(api) : "",
 			})),
 			activeApiId: settings.activeApiId,
 			pluginProfiles: JSON.parse(JSON.stringify(settings.pluginProfiles)) as Record<string, PluginProfile>,
 			skip: this.plugin.getGlobalSkips(),
-			excludePatterns: [...settings.excludePatterns],
 			targetLang: settings.targetLang,
-			glossary: settings.glossary,
-			allowKeylessApi: settings.allowKeylessApi,
 			autoTranslate: settings.autoTranslate,
 			cache: this.plugin.cache.exportEntries(),
 			owners: this.plugin.cache.exportOwners(),
@@ -2115,7 +1963,9 @@ class BackupModal extends Modal {
 			throw new Error("不是有效的设置页翻译插件备份");
 		}
 		const settings = this.plugin.settings;
+		const previousSecretIds = this.plugin.captureApiSecretIds();
 		const existing = new Map(settings.apis.map((api) => [api.id, api]));
+		const pendingKeys: Array<{ entry: ApiEntry; key: string }> = [];
 		let apiCount = 0;
 		if (Array.isArray(parsed.apis)) {
 			for (const raw of parsed.apis) {
@@ -2124,18 +1974,24 @@ class BackupModal extends Modal {
 				const previous = existing.get(id);
 				const entry: ApiEntry = {
 					id,
-					name: typeof raw.name === "string" ? raw.name : "未命名接口",
+					name: typeof raw.name === "string" && raw.name ? raw.name : "未命名接口",
 					baseUrl: typeof raw.baseUrl === "string" ? raw.baseUrl : "",
-					apiKey: typeof raw.apiKey === "string" && raw.apiKey
-						? raw.apiKey : previous?.apiKey ?? "",
 					model: typeof raw.model === "string" ? raw.model : "",
 					extraPrompt: typeof raw.extraPrompt === "string" ? raw.extraPrompt : "",
 				};
+				let key = typeof raw.apiKey === "string" ? raw.apiKey.trim() : "";
+				// 备份未包含 Key 时沿用该接口本地已有密钥（名称可能随备份变化，后续随 ID 迁移）。
+				if (!key && previous) key = this.plugin.getApiKey(previous);
+				pendingKeys.push({ entry, key });
 				existing.set(id, entry);
 				apiCount += 1;
 			}
 		}
 		settings.apis = Array.from(existing.values());
+		this.plugin.reconcileApiSecretIds(previousSecretIds);
+		for (const { entry, key } of pendingKeys) {
+			if (key) this.plugin.setApiKey(entry, key);
+		}
 		if (parsed.activeApiId === null) {
 			settings.activeApiId = null;
 		} else if (
@@ -2160,20 +2016,11 @@ class BackupModal extends Modal {
 				...parsed.skip.filter((x): x is string => typeof x === "string"),
 			]);
 		}
-		if (Array.isArray(parsed.excludePatterns)) {
-			settings.excludePatterns = Array.from(new Set([
-				...settings.excludePatterns,
-				...parsed.excludePatterns.filter((x): x is string => typeof x === "string").map((x) => x.trim()).filter(Boolean),
-			]));
-		}
-		if (typeof parsed.glossary === "string") settings.glossary = parsed.glossary;
-		if (typeof parsed.allowKeylessApi === "boolean") settings.allowKeylessApi = parsed.allowKeylessApi;
 		if (typeof parsed.autoTranslate === "boolean") settings.autoTranslate = parsed.autoTranslate;
 		const cacheResult = parsed.cache
 			? await this.plugin.cache.importEntries(parsed.cache, parsed.owners)
 			: { imported: 0, skipped: 0 };
 		await this.plugin.saveSettings();
-		this.plugin.reapplyExclusions();
 		await this.plugin.cache.flush();
 		const skippedNote = cacheResult.skipped > 0
 			? `，已跳过 ${cacheResult.skipped} 条超长或超额数据`
@@ -2183,7 +2030,7 @@ class BackupModal extends Modal {
 }
 
 /* ============================================================
-   译文缓存编辑 Modal
+   缓存管理 Modal：搜索编辑、按语言 / 插件 / 未安装插件清理
    ============================================================ */
 
 class TranslationCacheModal extends Modal {
@@ -2191,23 +2038,38 @@ class TranslationCacheModal extends Modal {
 	private query = "";
 	private listEl!: HTMLElement;
 	private countEl!: HTMLElement;
+	private langSelect!: HTMLSelectElement;
+	private ownersEl!: HTMLElement;
+	private ownersBlock!: HTMLDetailsElement;
+	private orphanBtn!: HTMLButtonElement;
 
 	constructor(
 		app: App,
-		private readonly plugin: SettingsPageTranslator
+		private readonly plugin: SettingsPageTranslator,
+		private readonly afterClose?: () => void
 	) {
 		super(app);
 	}
 
 	onOpen(): void {
-		this.titleEl.setText("编辑译文缓存");
+		this.titleEl.setText("缓存管理");
 		this.modalEl.addClass("st-cache-modal");
 		modalSkipContent(this.contentEl);
 		const { contentEl } = this;
 
 		this.lang = this.plugin.getTargetLang();
+		this.query = "";
 
 		const toolbar = contentEl.createDiv({ cls: "st-cache-toolbar" });
+		this.langSelect = toolbar.createEl("select", {
+			cls: "st-cache-lang",
+			attr: { "aria-label": "选择查看的目标语言" },
+		});
+		this.langSelect.addEventListener("change", () => {
+			this.lang = this.langSelect.value;
+			this.renderSummary();
+			this.renderList();
+		});
 		const search = new SearchComponent(toolbar);
 		search.setPlaceholder("搜索原文或译文…");
 		search.onChange((value) => {
@@ -2216,28 +2078,174 @@ class TranslationCacheModal extends Modal {
 		});
 
 		this.countEl = contentEl.createDiv({ cls: "st-hint" });
+
+		const actions = contentEl.createDiv({ cls: "st-cache-actions" });
+		const clearLangBtn = actions.createEl("button", {
+			text: "清理此语言",
+			cls: "mod-warning st-cache-clear-btn",
+		});
+		clearLangBtn.type = "button";
+		clearLangBtn.title = "删除当前所选目标语言的全部缓存（含通用缓存）";
+		this.armConfirm(clearLangBtn, async () => {
+			const removed = await this.plugin.cache.clearLanguage(this.lang);
+			new Notice(`已清理「${this.lang}」${removed} 条缓存`);
+			this.renderAll();
+		});
+
+		this.orphanBtn = actions.createEl("button", {
+			text: "清理未安装插件",
+			cls: "mod-warning st-cache-clear-btn",
+		});
+		this.orphanBtn.type = "button";
+		this.orphanBtn.title = "删除已卸载或已移除插件的残留缓存（所有语言）";
+		this.armConfirm(this.orphanBtn, async () => {
+			const owners = this.getOrphanOwners();
+			let removed = 0;
+			for (const owner of owners) removed += await this.plugin.cache.clearOwner(owner);
+			new Notice(`已清理 ${owners.length} 个未安装插件的 ${removed} 条缓存`);
+			this.renderAll();
+		});
+
+		const clearAllBtn = actions.createEl("button", {
+			text: "清空全部",
+			cls: "mod-warning st-cache-clear-btn",
+		});
+		clearAllBtn.type = "button";
+		this.armConfirm(clearAllBtn, async () => {
+			await this.plugin.cache.clear();
+			new Notice("翻译缓存已清空");
+			this.renderAll();
+		});
+
+		this.ownersBlock = contentEl.createEl("details", { cls: "st-cache-owners" });
+		this.ownersBlock.createEl("summary", {
+			cls: "st-cache-owners-summary",
+			text: "按插件查看",
+		});
+		this.ownersEl = this.ownersBlock.createDiv({ cls: "st-cache-owner-list" });
+
 		contentEl.createDiv({
 			cls: "st-hint",
-			text: `最多保留 ${CACHE_MAX_ENTRIES.toLocaleString()} 条；超过 ${CACHE_TTL_DAYS} 天未使用的译文会自动清理，并在下次需要时重新翻译。`,
+			text: `每个插件每种语言保存为独立文件；最多保留 ${CACHE_MAX_ENTRIES.toLocaleString()} 条，超过 ${CACHE_TTL_DAYS} 天未使用的译文会自动清理，并在下次需要时重新翻译。`,
 		});
 		this.listEl = contentEl.createDiv({ cls: "st-cache-list" });
-		this.renderList();
+		this.renderAll();
 	}
 
 	onClose(): void {
 		this.contentEl.empty();
+		this.afterClose?.();
+	}
+
+	/** 危险操作二次确认：第一次点击变为「再点一次确认」，3 秒内再次点击才执行。 */
+	private armConfirm(btn: HTMLButtonElement, run: () => Promise<void>): void {
+		let timer: number | null = null;
+		let armed = false;
+		const label = () => btn.dataset.label ?? btn.textContent ?? "";
+		btn.addEventListener("click", async () => {
+			if (!armed) {
+				armed = true;
+				btn.dataset.label = btn.dataset.label ?? btn.textContent ?? "";
+				btn.textContent = "再点一次确认";
+				btn.classList.add("is-armed");
+				if (timer !== null) window.clearTimeout(timer);
+				timer = window.setTimeout(() => {
+					timer = null;
+					armed = false;
+					btn.classList.remove("is-armed");
+					btn.textContent = label();
+				}, 3000);
+				return;
+			}
+			if (timer !== null) window.clearTimeout(timer);
+			armed = false;
+			btn.disabled = true;
+			btn.classList.remove("is-armed");
+			try {
+				await run();
+			} finally {
+				btn.disabled = false;
+				btn.textContent = label();
+			}
+		});
+	}
+
+	private renderAll(): void {
+		this.refreshLanguages();
+		this.renderSummary();
+		this.renderList();
+	}
+
+	private refreshLanguages(): void {
+		const cache = this.plugin.cache;
+		const langs = new Set<string>(cache.availableLanguages());
+		langs.add(this.plugin.getTargetLang());
+		if (this.lang) langs.add(this.lang);
+		const sorted = Array.from(langs).sort((a, b) => a.localeCompare(b));
+		this.langSelect.replaceChildren();
+		for (const lang of sorted) this.langSelect.createEl("option", { text: lang, value: lang });
+		if (!sorted.includes(this.lang)) this.lang = sorted[0] ?? this.plugin.getTargetLang();
+		this.langSelect.value = this.lang;
+	}
+
+	private renderSummary(): void {
+		this.renderOwners();
+		const orphans = this.getOrphanOwners();
+		const text = orphans.length > 0 ? `清理未安装插件（${orphans.length}）` : "清理未安装插件";
+		this.orphanBtn.dataset.label = text;
+		if (this.orphanBtn.textContent !== "再点一次确认") this.orphanBtn.textContent = text;
+		this.orphanBtn.disabled = orphans.length === 0;
+		this.orphanBtn.classList.toggle("is-empty", orphans.length === 0);
+	}
+
+	private renderOwners(): void {
+		const cache = this.plugin.cache;
+		const owners = cache.ownersFor(this.lang);
+		this.ownersEl.replaceChildren();
+		const summary = this.ownersBlock.querySelector("summary");
+		if (summary) summary.textContent = `按插件查看（${owners.length}）`;
+		if (owners.length === 0) {
+			this.ownersEl.createEl("p", { text: "该语言下暂无按插件保存的译文。", cls: "st-hint" });
+			return;
+		}
+		for (const { owner, count } of owners) {
+			const row = this.ownersEl.createDiv({ cls: "st-cache-owner-row" });
+			const installed = this.isInstalled(owner);
+			const name = row.createSpan({
+				cls: "st-cache-owner-name",
+				text: `${this.ownerLabel(owner)}${installed ? "" : "（未安装）"}`,
+			});
+			name.title = owner === "_global" ? "未归属任何插件的通用缓存" : owner;
+			row.createSpan({ cls: "st-cache-owner-count", text: `${count} 条` });
+			const btn = row.createEl("button", { text: "清除", cls: "st-cache-owner-clear" });
+			btn.type = "button";
+			btn.title = `清除「${this.ownerLabel(owner)}」在「${this.lang}」下的译文`;
+			this.armConfirm(btn, async () => {
+				const removed = await cache.clearOwner(owner, this.lang);
+				new Notice(`已清除 ${this.ownerLabel(owner)} 的 ${removed} 条缓存`);
+				this.renderAll();
+			});
+		}
 	}
 
 	private renderList(): void {
-		const entries = this.plugin.cache.entriesWithOwner(this.lang)
+		const all = this.plugin.cache.entriesWithOwner(this.lang);
+		const entries = all
 			.filter(({ original, translated }) =>
 				!this.query || original.toLowerCase().includes(this.query) || translated.toLowerCase().includes(this.query)
 			)
 			.sort((a, b) => a.original.localeCompare(b.original) || a.owner.localeCompare(b.owner));
 		this.listEl.empty();
-		this.countEl.textContent = entries.length > 100
-			? `找到 ${entries.length} 条，仅显示前 100 条；可继续搜索缩小范围。`
-			: `共 ${entries.length} 条译文，按插件分别保存；修改后点击「保存」立即生效。`;
+		if (this.query) {
+			this.countEl.textContent =
+				entries.length > 100
+					? `筛选结果 ${entries.length} 条，仅显示前 100 条；可继续搜索缩小范围。`
+					: `筛选结果 ${entries.length} 条（该语言共 ${all.length} 条）。`;
+		} else if (all.length === 0) {
+			this.countEl.textContent = `「${this.lang}」暂无译文缓存。`;
+		} else {
+			this.countEl.textContent = `「${this.lang}」共 ${all.length} 条译文，按插件分别保存；修改后点击「保存」立即生效。`;
+		}
 		if (entries.length === 0) {
 			this.listEl.createEl("p", { text: "没有匹配的译文。", cls: "st-hint" });
 			return;
@@ -2265,7 +2273,10 @@ class TranslationCacheModal extends Modal {
 				save.disabled = true;
 				try {
 					this.plugin.cache.set(entry.original, this.lang, next, entry.owner);
-					await this.plugin.cache.flush();
+					if (!(await this.plugin.cache.flush())) {
+						new Notice("保存失败：本地缓存写入失败");
+						return;
+					}
 					this.plugin.applyEditedTranslation(entry.original, this.lang, entry.owner);
 					save.textContent = "已保存";
 					window.setTimeout(() => { save.textContent = "保存"; }, 1200);
@@ -2276,12 +2287,33 @@ class TranslationCacheModal extends Modal {
 		}
 	}
 
+	private manifests(): Record<string, { name?: string }> | null {
+		const plugins = (this.plugin.app as unknown as {
+			plugins?: { manifests?: Record<string, { name?: string }> };
+		}).plugins;
+		const manifests = plugins?.manifests;
+		return manifests && typeof manifests === "object" ? manifests : null;
+	}
+
+	private isInstalled(owner: string): boolean {
+		if (owner === "_global") return true;
+		const manifests = this.manifests();
+		return !manifests || owner in manifests;
+	}
+
+	/** 缓存里存在、但当前 Obsidian 已没有对应插件的归属 ID。 */
+	private getOrphanOwners(): string[] {
+		const manifests = this.manifests();
+		if (!manifests) return [];
+		return this.plugin.cache
+			.listOwners()
+			.filter((owner) => owner !== "_global" && !(owner in manifests));
+	}
+
 	/** 缓存归属的展示名：优先插件名，无法识别时显示插件 ID。 */
 	private ownerLabel(owner: string): string {
 		if (owner === "_global") return "通用";
-		const manifests = (this.plugin.app as unknown as {
-			plugins?: { manifests?: Record<string, { name?: string }> };
-		}).plugins?.manifests;
+		const manifests = this.manifests();
 		return manifests?.[owner]?.name || owner;
 	}
 }
