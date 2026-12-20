@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { DEFAULT_SETTINGS, DEFAULT_USER_CONTENT_SELECTORS, normalizeSettings } from "../src/settings";
+import { DEFAULT_SETTINGS, DEFAULT_USER_CONTENT_SELECTORS, createApiEntryFromSelection, normalizeSettings } from "../src/settings";
 
 describe("normalizeSettings", () => {
 	it("空数据回退到默认值", () => {
@@ -148,5 +148,25 @@ describe("normalizeSettings", () => {
 		expect(normalizeSettings({ disabledControls: [" Button: Reload ", "nope"] }).disabledControls).toEqual([
 			"button:reload",
 		]);
+	});
+});
+
+describe("createApiEntryFromSelection", () => {
+	it("按预设名称生成带新 ID 的接口，空白接口生成可编辑的默认项，空值返回 null", async () => {
+		const { API_PRESETS } = await import("../src/settings");
+		const openai = createApiEntryFromSelection("OpenAI");
+		expect(openai).not.toBeNull();
+		expect(openai?.name).toBe("OpenAI");
+		expect(openai?.baseUrl).toBe("https://api.openai.com/v1");
+		expect(openai?.model).toBe("gpt-4o-mini");
+		expect(openai?.id).toBeTruthy();
+		expect(API_PRESETS.some((item) => item.name === "OpenAI")).toBe(true);
+
+		const blank = createApiEntryFromSelection("__blank__");
+		expect(blank?.name).toBe("未命名接口");
+		expect(blank?.id).not.toBe(openai?.id);
+
+		expect(createApiEntryFromSelection("")).toBeNull();
+		expect(createApiEntryFromSelection("不存在的预设")).toBeNull();
 	});
 });

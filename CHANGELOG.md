@@ -5,6 +5,14 @@
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [3.1.3] - 2026-12-20
+
+### Fixed
+- 修复「翻译接口管理」中无法添加接口的问题：移除依赖下拉 `change` 回调与按钮禁用状态的联动，「添加」按钮始终可点，点击时直接读取下拉当前值；未选择预设时给出提示，保存失败时回滚新增项并提示原因。
+
+### Changed
+- 接口管理预设选择逻辑抽为 `createApiEntryFromSelection` 并补充回归测试（含弹窗 DOM 添加流程）。
+
 ## [3.1.2] - 2026-12-20
 
 ### Fixed

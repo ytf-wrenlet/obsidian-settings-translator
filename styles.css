@@ -3069,10 +3069,6 @@ body.st-control-picking {
 	min-height: 34px;
 	padding: 0 14px;
 }
-.st-api-add .setting-item-control button:disabled {
-	opacity: 0.5;
-	cursor: not-allowed;
-}
 .st-api-badge {
 	display: inline-flex;
 	align-items: center;

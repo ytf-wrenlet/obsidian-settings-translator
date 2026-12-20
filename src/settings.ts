@@ -1,4 +1,4 @@
-import { App, Modal, Notice, PluginSettingTab, SearchComponent, Setting, ToggleComponent, setIcon } from "obsidian";
+import { App, DropdownComponent, Modal, Notice, PluginSettingTab, SearchComponent, Setting, ToggleComponent, setIcon } from "obsidian";
 import type SettingsPageTranslator from "./main";
 import { CACHE_MAX_ENTRIES, CACHE_TTL_DAYS } from "./cache";
 import { normalizeControlRules } from "./controls";
@@ -380,6 +380,13 @@ export function newApiEntry(): ApiEntry {
 	};
 }
 
+/** 根据下拉选项值生成新接口；空值或未知预设返回 null。 */
+export function createApiEntryFromSelection(selected: string): ApiEntry | null {
+	if (selected === "__blank__") return newApiEntry();
+	const preset = API_PRESETS.find((item) => item.name === selected);
+	return preset ? { ...preset, id: uid() } : null;
+}
+
 /* ---------- 工具：Modal 容器加 data-st-skip，避免插件自身翻译自己的界面 ---------- */
 function modalSkipContent(el: HTMLElement): void {
 	el.setAttribute("data-st-skip", "");
@@ -639,7 +646,7 @@ export class SettingsTranslatorSettingTab extends PluginSettingTab {
    翻译接口管理 Modal
    ============================================================ */
 
-class ApiManagerModal extends Modal {
+export class ApiManagerModal extends Modal {
 	constructor(
 		app: App,
 		private readonly plugin: SettingsPageTranslator
@@ -876,42 +883,42 @@ class ApiManagerModal extends Modal {
 		contentEl.empty();
 		modalSkipContent(contentEl);
 
-		// 顶部：预设下拉占满剩余宽度，「添加」按钮按内容收紧为固定宽度，未选择预设时禁用。
+		// 顶部：预设下拉占满剩余宽度，「添加」按钮始终可点，点击时再校验是否已选预设；
+		// 直接读取下拉当前值，避免依赖 change 回调导致选完预设仍无法添加。
 		const top = contentEl.createDiv({ cls: "st-api-toolbar st-api-add-toolbar" });
-		let selectedPreset = "";
 		const addSetting = new Setting(top).setName("添加接口").setClass("st-api-add");
-		let addButtonEl: HTMLButtonElement | null = null;
+		let presetDropdown: DropdownComponent | null = null;
 		addSetting.addDropdown((dd) => {
+			presetDropdown = dd;
 			dd.addOption("", "选择预设");
 			for (const p of API_PRESETS) dd.addOption(p.name, p.name);
 			dd.addOption("__blank__", "空白接口");
-			dd.onChange((value) => {
-				selectedPreset = value;
-				if (addButtonEl) addButtonEl.disabled = !value;
-			});
 		});
 		addSetting.addButton((btn) => {
-			addButtonEl = btn.buttonEl;
 			btn
 				.setButtonText("添加")
 				.setCta()
-				.setDisabled(true)
 				.onClick(async () => {
-					let entry: ApiEntry;
-					if (selectedPreset === "__blank__") {
-						entry = newApiEntry();
-					} else {
-						const preset = API_PRESETS.find((x) => x.name === selectedPreset);
-						if (!preset) {
-							new Notice("请先选择预设或「空白接口」");
-							return;
-						}
-						entry = { ...preset, id: uid() };
+					const selected = presetDropdown?.selectEl?.value ?? "";
+					const entry = createApiEntryFromSelection(selected);
+					if (!entry) {
+						new Notice("请先选择预设或「空白接口」");
+						return;
 					}
+					const previousActive = settings.activeApiId;
 					settings.apis.push(entry);
 					if (!settings.activeApiId) settings.activeApiId = entry.id;
+					settings.apiCardExpanded ??= {};
 					settings.apiCardExpanded[entry.id] = true;
-					await this.plugin.saveSettings();
+					try {
+						await this.plugin.saveSettings();
+					} catch (error) {
+						settings.apis = settings.apis.filter((api) => api.id !== entry.id);
+						settings.activeApiId = previousActive;
+						delete settings.apiCardExpanded[entry.id];
+						new Notice(`添加接口失败：${error instanceof Error ? error.message : String(error)}`);
+						return;
+					}
 					new Notice(`已添加「${entry.name}」`);
 					this.render();
 				});
